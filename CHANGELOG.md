@@ -5,6 +5,22 @@ All notable changes to **Rex Glance** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0-beta.2] - 2026-12-07
+
+### Added
+- **Live Dev-Server Web Preview (`WKWebView`):**
+  - Open or review live HTTP/HTTPS URLs directly inside the floating HUD (`glance open http://localhost:3000`, `glance review --url http://localhost:3000/settings --wait --json`, `--mode web`), with full support in `glance mcp` and `glance-remote`.
+  - Responsive viewport presets, live reload (`Cmd+R`), and isolated link-scheme guard for safe local/dev previewing.
+  - **Browse ↔ Annotate (`A`)**: captures a crisp 2× Retina snapshot of the live page so you can drop pins or bounding boxes wired directly into `ImageCropRenderer` and remote `CropUploader`.
+- **Native Settings Window (`Cmd+,` / HUD gear button / menu bar):**
+  - Floats cleanly above the HUD with a Carbon **Global Review Inbox Hotkey** (default `Ctrl+Option+G`) + interactive Shortcut Recorder.
+  - **Match Rex** live theme and code font inheritance (reads Rex `themes.json` + defaults, alongside polished System / Dark / Light palettes).
+  - Configurable diff context lines, **Clear Web Preview Data**, and safe async **Reset SSH ControlMaster Sockets**.
+- **HUD Ergonomics & Code Viewer Polish:**
+  - Resizable and header-draggable HUD with 1-click **Expand / Restore**.
+  - Fixed full-width horizontal code scrolling plus 1-click **Line Wrap (`W`)** toggle.
+  - Discoverable **Add Note** footer and double-click line composing.
+
 ## [0.3.0-beta.1] - 2026-12-06
 
 ### Added

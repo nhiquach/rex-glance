@@ -13,10 +13,11 @@ When coding agents edit files or generate screenshots in local or remote Linux d
 Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding agent asks for human review:
 
 - **Sub-50ms floating inspection:** Automatically extracts touched file paths from the focused Rex pane and opens a translucent HUD centered over your Rex window without stealing app activation.
-- **Rich native viewers:** Tree-sitter syntax-highlighted diffs & files (Swift, TypeScript, Go, Rust, JSON, Bash) with collapsible unchanged hunks, rendered Markdown preview, interactive JSON tree, and zoomable image preview.
+- **Rich native viewers & live Web preview:** Tree-sitter syntax-highlighted diffs & files (Swift, TypeScript, Go, Rust, JSON, Bash) with collapsible unchanged hunks, horizontal scroll & line wrap (`W`), rendered Markdown preview, interactive JSON tree, zoomable image preview, and a live `WKWebView` dev-server preview (`glance open http://localhost:3000`) with viewport presets and 2× Retina **Browse ↔ Annotate (`A`)** snapshot capture.
+- **Native Settings & Match Rex theming:** Press `Cmd+,` (or click the gear icon) for a Settings window floating above the HUD — live **Match Rex** theme & code font inheritance (plus System / Dark / Light), configurable Carbon global Review Inbox hotkey (default `Ctrl+Option+G`), diff context lines, web data cleanup, and async SSH socket reset.
 - **Blocking agent review gates & branch diffs:** Agents can summon `glance review ... --wait --json` (or `--base main` to review an entire branch against a base ref), attach inline `--callout` highlights on risky lines, compare `--compare before.png after.png` screenshots with a swipe slider, and receive structured JSON approval or change requests.
 - **Visual grounding crops:** Drop a pin or bounding box on an image and Rex Glance renders a zoomed annotated PNG crop (and uploads it to remote Rex hosts automatically) alongside `(x, y, w, h)` coordinates for multimodal agents.
-- **Multi-agent Review Inbox:** Watches live Rex events and OSC 7501 `program_status` (`blocked` / `needs_input`) plus pending review gates, showing a menu-bar count badge you can triage sequentially with **`Ctrl+Cmd+G`**.
+- **Multi-agent Review Inbox:** Watches live Rex events and OSC 7501 `program_status` (`blocked` / `needs_input`) plus pending review gates, showing a menu-bar count badge you can triage sequentially with **`Ctrl+Cmd+G`** in Rex or the system-wide **`Ctrl+Option+G`** global hotkey.
 - **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview` and `glance_request_review` with optional `base`/`pwd` support, plus `glance_inbox_list`).
 - **Local & remote ready:** Works across local folders, multiplexed SSH (`ControlMaster`) over Tailscale/SSH, Rex Remote Control (`rex -S` / `rex open`), and remote-initiated blocking reviews via `scripts/glance-remote` + `scripts/glance-tunnel.sh`.
 
@@ -107,8 +108,8 @@ glance skill show
 ```
 
 To connect an MCP-capable client (Claude Code, Codex, Antigravity, etc.), configure it to launch **`glance mcp`** over stdio. It exposes:
-- `glance_show_preview` *(supports optional `base` and `pwd`)*
-- `glance_request_review` *(supports optional `base` and `pwd`)*
+- `glance_show_preview` *(supports optional `url`, `base`, and `pwd`)*
+- `glance_request_review` *(supports optional `url`, `base`, and `pwd`)*
 - `glance_inbox_list`
 
 See [rex-plugin/README.md](rex-plugin/README.md) for advanced Lua options (`glance_bin`, `rex_bin`, custom keys, or standalone remote Rex server setup).
@@ -123,6 +124,10 @@ glance open
 
 # Open a specific file at a line/column (or force diff mode)
 glance open Sources/GlanceCore/Contracts.swift:42 --mode diff
+
+# Preview a live local dev server or capture annotated UI review feedback
+glance open http://localhost:3000
+glance review --url http://localhost:3000/settings --question "Check header alignment?" --wait --json
 
 # Review an entire branch (commits + uncommitted edits) against a base ref
 glance open --base main
@@ -157,25 +162,30 @@ glance close
 
 ## Keyboard Shortcuts
 
-### Inside Rex
+### Inside Rex & System-Wide
 | Shortcut | Action |
 | --- | --- |
 | `Cmd+G` | Summon Rex Glance for the focused pane (auto mode) |
 | `Shift+Cmd+G` | Summon Rex Glance in diff mode |
-| `Ctrl+Cmd+G` | Open the next waiting item in the Multi-Agent Review Inbox |
+| `Ctrl+Cmd+G` | Open the next waiting item in the Multi-Agent Review Inbox (in Rex) |
+| `Ctrl+Option+G` | System-wide global hotkey to open the next Review Inbox item *(customizable in Settings)* |
 
 ### Inside the HUD
 | Shortcut | Action |
 | --- | --- |
+| `Cmd+,` | Open native Settings window (floating above HUD) |
 | `j` / `k` or `↓` / `↑` | Move line cursor |
 | `V` | Toggle visual line-range selection |
 | `n` / `p` | Jump to next / previous diff hunk (in diff view) |
 | `d` | Toggle Diff / Raw File view |
+| `W` | Toggle line wrap in Code / Diff view |
 | `Space` | Expand / collapse folded unchanged code block |
 | `p` | Toggle Markdown preview or JSON tree (outside diff view) |
+| `A` / `Cmd+R` | Toggle Browse ↔ Annotate (2× Retina snapshot) / Reload in live Web preview |
+| `M` | Cycle Swipe / Side-by-Side modes in Image Compare view |
 | `1`–`9`, `Tab` / `Shift+Tab`, `Cmd+]` / `Cmd+[` | Switch between detected candidate files |
 | `+` / `=` / `-` / `0` | Zoom image in / out / reset (click to pin, drag to draw box) |
-| `Enter` or `c` | Open inline steering note composer for current selection or file |
+| `Enter`, `c`, or double-click line | Open inline steering note composer for current selection or file |
 | `Enter` *(in composer)* | Queue note and keep browsing |
 | `Cmd+Return` | Submit all queued notes to the Rex pane (or **Request Changes** in a review gate) |
 | `Cmd+Shift+A` | **Approve** in an agent review gate |
