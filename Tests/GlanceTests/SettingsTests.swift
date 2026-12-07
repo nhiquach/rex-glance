@@ -9,7 +9,7 @@ enum SettingsTests {
     static func register(_ runner: TestRunner) {
         runner.test("settings", "Appearance normalizes input and round-trips through JSON") {
             let small = HUDAppearanceSettings(fontFamily: " \n", fontSize: 1, diffContextLines: -2)
-            try expectEqual(small.fontFamily, HUDAppearanceSettings.systemFontFamily)
+            try expectEqual(small.fontFamily, HUDAppearanceSettings.matchRexFontFamily)
             try expectEqual(small.fontSize, 10)
             try expectEqual(small.diffContextLines, 1)
             let large = HUDAppearanceSettings(fontFamily: "Menlo", fontSize: 21, theme: .dark, diffContextLines: 26)
@@ -222,6 +222,21 @@ enum SettingsTests {
             )
             try expect(missing.isDark)
             try expectEqual(missing.palette, nil)
+
+            let available: Set<String> = ["Menlo", "JetBrains Mono", "SF Mono"]
+            try expectEqual(
+                RexThemeLoader.resolveFontFamily(HUDAppearanceSettings.matchRexFontFamily, defaults: rexDefaults, availableFamilies: available),
+                "Menlo"
+            )
+            rexDefaults.set("JetBrains Mono", forKey: "Workspace.terminalFontFamily")
+            try expectEqual(
+                RexThemeLoader.resolveFontFamily(HUDAppearanceSettings.matchRexFontFamily, defaults: rexDefaults, availableFamilies: available),
+                "JetBrains Mono"
+            )
+            try expectEqual(
+                RexThemeLoader.resolveFontFamily("SF Mono", defaults: rexDefaults, availableFamilies: available),
+                "SF Mono"
+            )
         }
     }
 

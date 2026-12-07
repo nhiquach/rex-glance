@@ -15,11 +15,7 @@ struct CodeDiffView: View {
     private static let composerID = "glanceCodeComposer"
 
     private var codeFont: Font {
-        if appearance.fontFamily == HUDAppearanceSettings.systemFontFamily {
-            .system(size: appearance.fontSize, design: .monospaced)
-        } else {
-            .custom(appearance.fontFamily, size: appearance.fontSize)
-        }
+        RexThemeLoader.swiftUIFont(family: appearance.fontFamily, size: appearance.fontSize)
     }
 
     private var gutterWidth: CGFloat {

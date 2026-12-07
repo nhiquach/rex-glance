@@ -235,13 +235,15 @@ private final class SettingsModel {
 private struct SettingsView: View {
     @Bindable var model: SettingsModel
 
-    private static let fontFamilies = [HUDAppearanceSettings.systemFontFamily] +
-        NSFontManager.shared.availableFontFamilies.filter { family in
-            (NSFontManager.shared.availableMembers(ofFontFamily: family) ?? []).contains { member in
-                guard let name = member.first as? String else { return false }
-                return NSFont(name: name, size: 12)?.isFixedPitch == true
-            }
-        }.sorted()
+    private static let fontFamilies = [
+        HUDAppearanceSettings.matchRexFontFamily,
+        HUDAppearanceSettings.systemFontFamily,
+    ] + NSFontManager.shared.availableFontFamilies.filter { family in
+        (NSFontManager.shared.availableMembers(ofFontFamily: family) ?? []).contains { member in
+            guard let name = member.first as? String else { return false }
+            return NSFont(name: name, size: 12)?.isFixedPitch == true
+        }
+    }.sorted()
 
     var body: some View {
         TabView {
@@ -307,6 +309,11 @@ private struct SettingsView: View {
                             if !Self.fontFamilies.contains(model.appearance.fontFamily) {
                                 Text(model.appearance.fontFamily).tag(model.appearance.fontFamily)
                             }
+                        }
+                        if model.appearance.fontFamily == HUDAppearanceSettings.matchRexFontFamily {
+                            Text("Inheriting Rex font: \(RexThemeLoader.resolveFontFamily(model.appearance.fontFamily))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         let size = appearanceBinding(\.fontSize)
                         LabeledContent("Font Size") {
@@ -393,11 +400,7 @@ private struct SettingsView: View {
     }
 
     private var previewFont: Font {
-        let appearance = model.appearance
-        if appearance.fontFamily == HUDAppearanceSettings.systemFontFamily {
-            return .system(size: appearance.fontSize, design: .monospaced)
-        }
-        return .custom(appearance.fontFamily, size: appearance.fontSize)
+        RexThemeLoader.swiftUIFont(family: model.appearance.fontFamily, size: model.appearance.fontSize)
     }
 
     private func appearanceBinding<Value>(_ path: WritableKeyPath<HUDAppearanceSettings, Value>) -> Binding<Value> {

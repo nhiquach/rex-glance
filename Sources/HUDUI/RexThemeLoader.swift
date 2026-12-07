@@ -92,8 +92,45 @@ public struct RexThemePalette: Sendable, Equatable {
 
 public enum RexThemeLoader {
     public static let rexBundleID = "com.superlogical.rex"
+    public static let rexDefaultFontFamily = "Menlo"
     private static let defaultDarkThemeID = "merino-dark"
     private static let defaultLightThemeID = "alpine-milk"
+    private static let rexFontKeys = [
+        "Workspace.terminalFontFamily",
+        "Workspace.fontFamily",
+        "Terminal.fontFamily",
+        "fontFamily",
+    ]
+
+    public static func resolveFontFamily(
+        _ configured: String,
+        defaults: UserDefaults? = UserDefaults(suiteName: rexBundleID),
+        availableFamilies: Set<String>? = nil
+    ) -> String {
+        guard configured == HUDAppearanceSettings.matchRexFontFamily else {
+            return configured
+        }
+        let installed = availableFamilies ?? Set(NSFontManager.shared.availableFontFamilies)
+        for key in rexFontKeys {
+            if let value = defaults?.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty, installed.contains(value) {
+                return value
+            }
+        }
+        return installed.contains(rexDefaultFontFamily) ? rexDefaultFontFamily : HUDAppearanceSettings.systemFontFamily
+    }
+
+    public static func swiftUIFont(
+        family configured: String,
+        size: Double,
+        defaults: UserDefaults? = UserDefaults(suiteName: rexBundleID)
+    ) -> Font {
+        let resolved = resolveFontFamily(configured, defaults: defaults)
+        if resolved == HUDAppearanceSettings.systemFontFamily {
+            return .system(size: size, design: .monospaced)
+        }
+        return .custom(resolved, size: size)
+    }
 
     private final class Cache: @unchecked Sendable {
         private let lock = NSLock()

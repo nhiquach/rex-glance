@@ -72,6 +72,7 @@ public struct HotkeySpec: Codable, Sendable, Equatable, Hashable {
 }
 
 public struct HUDAppearanceSettings: Codable, Sendable, Equatable, Hashable {
+    public static let matchRexFontFamily = "Match Rex"
     public static let systemFontFamily = "System Mono"
     public static let defaultFontSize: Double = 12
     public static let fontSizeRange: ClosedRange<Double> = 10...20
@@ -84,13 +85,13 @@ public struct HUDAppearanceSettings: Codable, Sendable, Equatable, Hashable {
     public var diffContextLines: Int
 
     public init(
-        fontFamily: String = Self.systemFontFamily,
+        fontFamily: String = Self.matchRexFontFamily,
         fontSize: Double = Self.defaultFontSize,
         theme: ThemeOverride = .rex,
         diffContextLines: Int = Self.defaultDiffContextLines
     ) {
         self.fontFamily = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? Self.systemFontFamily : fontFamily
+            ? Self.matchRexFontFamily : fontFamily
         self.fontSize = Self.clampFontSize(fontSize)
         self.theme = theme
         self.diffContextLines = Self.clampDiffContextLines(diffContextLines)
