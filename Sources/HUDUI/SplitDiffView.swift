@@ -238,20 +238,7 @@ struct SplitDiffView: View {
         for noteRow in noteTargetRows(for: row) {
             if session.composerRow == noteRow.id, session.queue.draft != nil { return true }
             guard let line = noteRow.line else { continue }
-            let hasMatch = session.queue.notes.contains { note in
-                guard note.path == session.document?.resolvedPath,
-                      case let .lines(_, end, _, side) = note.anchor else { return false }
-                if let original = session.noteRows[note.id], navigation.hasRow(original) {
-                    return original == noteRow.id
-                }
-                if side == .old {
-                    return end == line.oldLineNumber && line.kind == .deletion
-                }
-                return end == line.newLineNumber ||
-                    (end == line.oldLineNumber && line.kind == .deletion &&
-                     !navigation.rows.contains { $0.line?.newLineNumber == end })
-            }
-            if hasMatch { return true }
+            if !presentation.notes(for: noteRow, line: line).isEmpty { return true }
         }
         return false
     }
@@ -319,13 +306,13 @@ struct SplitDiffView: View {
                     .foregroundStyle(presentation.markerColor(line.kind))
                     .frame(width: markerWidth)
                 if fixedHeight {
-                    presentation.highlightedText(line, id: cell.row.id, ranges: cell.highlights)
+                    presentation.highlightedText(line, id: cell.row.id, ranges: cell.highlights, side: pane)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.trailing, trailing)
                 } else {
-                    presentation.highlightedText(line, id: cell.row.id, ranges: cell.highlights)
+                    presentation.highlightedText(line, id: cell.row.id, ranges: cell.highlights, side: pane)
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: textWidth, alignment: .leading)

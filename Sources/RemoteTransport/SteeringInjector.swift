@@ -3,14 +3,34 @@ import Foundation
 import GlanceCore
 
 public struct SteeringInjector: SteeringInjectorProtocol {
-    public init() {}
+    private let runRex: @Sendable ([String], String?, Data?) async throws -> String
+    private let writeClipboard: @MainActor @Sendable (String) throws -> Void
+
+    public init() {
+        self.init(
+            runRex: { try await RexCLI.run($0, server: $1, stdin: $2).stdoutText },
+            writeClipboard: { payload in
+                let clipboard = NSPasteboard.general
+                clipboard.clearContents()
+                guard clipboard.setString(payload, forType: .string) else { throw TransportError.clipboardUnavailable }
+            }
+        )
+    }
+
+    init(
+        runRex: @escaping @Sendable ([String], String?, Data?) async throws -> String,
+        writeClipboard: @escaping @MainActor @Sendable (String) throws -> Void
+    ) {
+        self.runRex = runRex
+        self.writeClipboard = writeClipboard
+    }
 
     public func inject(notes: [SteeringNote], target: GlanceTarget, autoEnter: Bool) async throws -> InjectionResult {
         let payload = SteeringFormatter.format(notes)
         if let block = target.blockID, !target.fallbackClipboard {
             let server = RexScreen.server(for: target)
             let session = target.sessionID ?? block
-            let modes = try? await RexScreen.call("modes", block: block, session: session, server: server)
+            let modes = try? await runRex(["block", "call", "-s", session, "-b", block, "modes", "{}"], server, nil)
             try Task.checkCancellation()
             let bracketed = payload.contains("\n") && modes.map(Self.bracketedPasteEnabled) == true
             // When bracketed paste is unavailable and autoEnter is off, avoid raw LF bytes that
@@ -30,30 +50,37 @@ public struct SteeringInjector: SteeringInjectorProtocol {
             let input = Data(safeText.utf8)
 
             do {
-                _ = try await RexCLI.run(["send", "-s", session, "-b", block], server: server, stdin: input)
+                _ = try await runRex(["send", "-s", session, "-b", block], server, input)
             } catch {
                 try Task.checkCancellation()
-                // Fall through to clipboard only when the text itself was not delivered.
-                return try await copyToClipboard(payload)
+                return try await copyToClipboard(
+                    payload, target: target, reason: "rex send to \(block) failed: \(error.localizedDescription)"
+                )
             }
             if autoEnter {
-                _ = try? await RexCLI.run(["send-key", "-s", session, "-b", block, "enter"], server: server)
+                _ = try? await runRex(["send-key", "-s", session, "-b", block, "enter"], server, nil)
             }
-            return InjectionResult(channel: .rexSend, payload: payload, bytesSent: input.count)
+            return InjectionResult(
+                channel: .rexSend, payload: payload, bytesSent: input.count,
+                targetServer: server, targetSessionID: session, targetBlockID: block
+            )
         }
 
-        return try await copyToClipboard(payload)
+        let reason = target.fallbackClipboard ? "Clipboard fallback requested" : "No target Rex block ID"
+        return try await copyToClipboard(payload, target: target, reason: reason)
     }
 
-    private func copyToClipboard(_ payload: String) async throws -> InjectionResult {
+    private func copyToClipboard(_ payload: String, target: GlanceTarget, reason: String) async throws -> InjectionResult {
         try Task.checkCancellation()
         try await MainActor.run {
             try Task.checkCancellation()
-            let clipboard = NSPasteboard.general
-            clipboard.clearContents()
-            guard clipboard.setString(payload, forType: .string) else { throw TransportError.clipboardUnavailable }
+            try writeClipboard(payload)
         }
-        return InjectionResult(channel: .clipboard, payload: payload, bytesSent: payload.utf8.count)
+        return InjectionResult(
+            channel: .clipboard, payload: payload, bytesSent: payload.utf8.count,
+            targetServer: RexScreen.server(for: target), targetSessionID: target.sessionID,
+            targetBlockID: target.blockID, fallbackReason: reason
+        )
     }
 
     public static func bracketedPasteEnabled(_ output: String) -> Bool {

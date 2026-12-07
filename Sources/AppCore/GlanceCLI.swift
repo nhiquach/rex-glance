@@ -5,9 +5,16 @@ import GlanceCore
 public enum GlanceCLI {
     public static func run(_ arguments: [String]) -> Int32 {
         do {
-            switch try CLIArguments.parse(arguments) {
+            let command: CLIArguments
+            if arguments == ["status", "--text"] {
+                command = .request(.status, target: nil, json: false, launch: false)
+            } else {
+                command = try CLIArguments.parse(arguments)
+            }
+            switch command {
             case .help:
                 print(CLIArguments.helpText)
+                print("\nStatus options\n  --text  Show human-readable status, summon timings, and the last delivery.")
             case .skill(let action):
                 try GlanceSkill.run(action)
             case .mcp:
@@ -45,6 +52,11 @@ public enum GlanceCLI {
             case .timedOut: print("Review timed out")
             }
             if !result.formattedNotes.isEmpty { print(result.formattedNotes) }
+            let failedCropCount = result.failedCropCount ?? 0
+            if failedCropCount > 0 {
+                let crops = failedCropCount == 1 ? "visual crop" : "visual crops"
+                printError("Warning: Upload failed for \(failedCropCount) \(crops). No local Mac path was sent for the failed uploads.")
+            }
             return result.decision == .dismissed || result.decision == .timedOut ? 2 : 0
         }
         if response.ok, request.review?.wait == true {
@@ -56,6 +68,8 @@ public enum GlanceCLI {
             printError(response.message ?? "Request failed.")
         } else if request.command == .ping {
             print(String(format: "%.2f ms", roundTripMs))
+        } else if request.command == .status {
+            printStatus(response)
         } else if request.command == .inbox, let items = response.inboxItems {
             if items.isEmpty { print("Review Inbox is empty.") }
             for item in items {
@@ -68,6 +82,21 @@ public enum GlanceCLI {
             print(message)
         }
         return response.ok ? 0 : 1
+    }
+
+    private static func printStatus(_ response: IPCResponse) {
+        if let message = response.message { print(message) }
+        if let targets = response.recentTargets, !targets.isEmpty {
+            print("Recent targets")
+            for target in targets { print("  \(target)") }
+        }
+        if let metrics = response.summonMetrics {
+            print(String(format: "shortcut-to-panel %.2f ms", metrics.shortcutToPanelMs))
+            let firstSelectable = metrics.shortcutToFirstSelectableMs.map { String(format: "%.2f ms", $0) }
+            print("shortcut-to-first-selectable \(firstSelectable ?? "unavailable")")
+            if let label = metrics.missingDiffLabel { print("Missing diff — \(label)") }
+        }
+        if let outcome = response.lastDelivery { print("Last delivery — \(outcome.summary)") }
     }
 
     private static func printJSON(_ value: some Encodable) throws {

@@ -61,6 +61,35 @@ private extension LoadedDocument {
     }
 }
 
+struct SearchMatch: Equatable {
+    let rowID: CodeNavigation.RowID
+    let lineNumber: Int?
+    let side: DiffSide?
+    let range: NSRange
+    var foldedRange: ClosedRange<Int>?
+}
+
+struct QuickSwitcherItem: Identifiable, Equatable {
+    enum ID: Hashable {
+        case inbox(UUID)
+        case candidate(Int)
+        case symbol(Int)
+    }
+
+    let id: ID
+    let title: String
+    let detail: String
+    var status: String? = nil
+
+    var category: String {
+        switch id {
+        case .inbox: "Review"
+        case .candidate: "File"
+        case .symbol: "Symbol"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class HUDSession {
@@ -85,6 +114,18 @@ final class HUDSession {
     var splitDiff = false
     var isExpanded = false
     var scrollRequest = 0
+    var isSearching = false
+    var searchQuery = ""
+    private(set) var searchMatches: [SearchMatch] = []
+    private(set) var activeSearchMatchIndex = 0
+    private var searchIndicesByRow: [CodeNavigation.RowID: [Int]] = [:]
+    var isSearchFieldFocused = false
+    private(set) var searchFocusRequest = 0
+    var isSwitcherOpen = false
+    var switcherQuery = "" {
+        didSet { switcherSelectionIndex = 0 }
+    }
+    private(set) var switcherSelectionIndex = 0
     var zoom: CGFloat = 1
     var imageCompareMode: ImageCompareMode = .afterOnly
     private var storedSwipePosition: CGFloat = 0.5
@@ -119,9 +160,10 @@ final class HUDSession {
         onParkReview?(review.reviewID)
     }
 
-    func applyReloadedDocument(_ document: LoadedDocument) {
-        present(document)
+    var isLoadingReview: Bool {
+        review == nil && inboxItems.contains { $0.id == activeInboxID && $0.kind == .reviewRequest }
     }
+    var webAnnotating = false
     var imageMarkers: [SteeringAnchor] = []
     var composerRow: CodeNavigation.RowID?
     var noteRows: [UUID: CodeNavigation.RowID] = [:]
@@ -135,6 +177,20 @@ final class HUDSession {
     var usesCode: Bool { navigation != nil && !showsPreview }
     var canSplitDiff: Bool { usesCode && navigation?.isDiff == true && navigation?.hunks.isEmpty == false }
     var usesSplitDiff: Bool { canSplitDiff && splitDiff }
+    var canJumpToOrigin: Bool {
+        review?.canJumpToOrigin == true || document?.target.blockID != nil || activeInboxID != nil
+    }
+    var canReloadDocument: Bool {
+        switch document?.kind {
+        case .code, .json, .markdown: true
+        default: false
+        }
+    }
+    var displacedNotes: [SteeringNote] {
+        queue.notes.filter {
+            displacedNoteIDs.contains($0.id) && isNoteInCurrentCandidate(noteID: $0.id, path: $0.path)
+        }
+    }
     var hasNotesToSubmit: Bool {
         !queue.notes.isEmpty || !queue.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -143,6 +199,7 @@ final class HUDSession {
     }
 
     @ObservationIgnored private var preparation: Task<Void, Never>?
+    @ObservationIgnored private var awaitsFirstSelectable = false
     @ObservationIgnored var onSelect: (@Sendable (ExtractedCandidate) -> Void)?
     @ObservationIgnored var onSubmit: (@Sendable ([SteeringNote], Bool) -> Void)?
     @ObservationIgnored var onDismiss: (@Sendable () -> Void)?
@@ -156,6 +213,7 @@ final class HUDSession {
     @ObservationIgnored weak var webBrowser: WebBrowser?
     private var webSnapshots: [String: WebSnapshot] = [:]
     private var noteCandidateKeys: [UUID: String] = [:]
+    private var displacedAnchorText: [UUID: [String]] = [:]
 
     var activeCandidateKey: String? {
         guard let path = document?.resolvedPath else { return nil }
@@ -215,7 +273,7 @@ final class HUDSession {
         }
     }
 
-    private func isNoteInCurrentCandidate(noteID: UUID, path: String?) -> Bool {
+    func isNoteInCurrentCandidate(noteID: UUID, path: String?) -> Bool {
         guard let key = activeCandidateKey else { return false }
         if let bound = noteCandidateKeys[noteID] { return bound == key }
         return path != nil && path == document?.resolvedPath
@@ -254,7 +312,19 @@ final class HUDSession {
     }
 
     func present(_ document: LoadedDocument) {
+        closeSearch()
+        awaitsFirstSelectable = true
+        prepareDocument(document, reloading: false)
+    }
+
+    func applyReloadedDocument(_ document: LoadedDocument) {
+        prepareDocument(document, reloading: true)
+    }
+
+    private func prepareDocument(_ document: LoadedDocument, reloading: Bool) {
         preparation?.cancel()
+        let previous = reloading ? navigation : nil
+        let previousLine = previous?.rows.first { $0.id == previous?.cursor }?.line
         phase = .document(document)
         if !document.candidates.isEmpty || candidates.isEmpty { candidates = document.candidates }
         let matchesCurrent = candidates.indices.contains(candidateIndex) &&
@@ -271,39 +341,161 @@ final class HUDSession {
            }) ?? candidates.firstIndex(where: { $0.resolvedPath == document.resolvedPath }) {
             candidateIndex = index
         }
-        preview = nil
-        navigation = nil
-        code = []
-        deletedCode = [:]
-        zoom = 1
-        imageCompareMode = document.beforeBinaryData == nil ? .afterOnly : .swipe
-        swipePosition = 0.5
-        imageSelection = nil
-        jsonSelection = nil
-        imageMarkers = []
-        composerRow = nil
+        if !reloading {
+            preview = nil
+            navigation = nil
+            code = []
+            deletedCode = [:]
+            zoom = 1
+            imageCompareMode = document.beforeBinaryData == nil ? .afterOnly : .swipe
+            swipePosition = 0.5
+            imageSelection = nil
+            jsonSelection = nil
+            imageMarkers = []
+            composerRow = nil
+        }
 
         switch document.kind {
         case .code, .json, .markdown:
-            let showDiff = document.target.mode != .file && !document.diffHunks.isEmpty
-            let targetLine = document.target.line ?? document.callouts.first?.startLine
-            showsPreview = !showDiff && document.target.mode != .file && document.callouts.isEmpty &&
-                (document.kind == .json || document.kind == .markdown)
+            let showDiff = previous?.isDiff ?? (document.target.mode != .file && !document.diffHunks.isEmpty)
+            let targetLine = previousLine?.newLineNumber ?? previousLine?.oldLineNumber ??
+                document.target.line ?? document.callouts.first?.startLine
+            if !reloading {
+                showsPreview = !showDiff && document.target.mode != .file && document.callouts.isEmpty &&
+                    (document.kind == .json || document.kind == .markdown)
+            }
             preparation = Task { [weak self] in
                 let preview = await Task.detached(priority: .userInitiated) { PreparedPreview(document) }.value
                 guard !Task.isCancelled, let self else { return }
                 self.preview = preview
-                if document.kind == .json && preview.json == nil { self.showsPreview = false }
+                if self.showsPreview && preview.json == nil && preview.markdown == nil { self.showsPreview = false }
                 self.code = preview.syntax.attributedLines()
                 self.deletedCode = preview.deletedLines.compactMapValues { $0.attributedLines().first }
                 let source = preview.syntax.code as NSString
-                self.navigation = CodeNavigation(fileLines: preview.syntax.lines.map { source.substring(with: $0) },
-                                                 hunks: document.diffHunks, showDiff: showDiff,
-                                                 targetLine: targetLine)
+                var navigation = CodeNavigation(fileLines: preview.syntax.lines.map { source.substring(with: $0) },
+                                                hunks: document.diffHunks, showDiff: showDiff,
+                                                targetLine: targetLine)
+                if reloading {
+                    self.rebindReloadedNotes(in: &navigation, previous: previous)
+                    if previousLine?.kind == .deletion, let oldLine = previousLine?.oldLineNumber,
+                       let row = navigation.rows.first(where: { $0.line?.kind == .deletion && $0.line?.oldLineNumber == oldLine }) {
+                        navigation.select(row.id, extending: false)
+                    }
+                }
+                self.navigation = navigation
+                if self.isSearching { self.refreshSearch() }
                 self.scrollRequest += 1
+                if document.diffHunks.isEmpty {
+                    self.reportFirstSelectable("line_file_only",
+                        document.transportUsed == .rexTransport ? "Diff unavailable (file only)" : nil)
+                } else {
+                    self.reportFirstSelectable("hunk", nil)
+                }
             }
         case .image, .webURL, .binaryTooLarge, .binaryUnsupported:
             showsPreview = false
+            preview = nil
+            navigation = nil
+            code = []
+            deletedCode = [:]
+            closeSearch()
+            if case .image = document.kind { reportFirstSelectable("image", nil) }
+            if case .webURL = document.kind { reportFirstSelectable("web", nil) }
+        }
+    }
+
+    private func reportFirstSelectable(_ kind: String, _ missingDiffLabel: String?) {
+        guard awaitsFirstSelectable else { return }
+        awaitsFirstSelectable = false
+        onFirstSelectableReady?(kind, missingDiffLabel)
+    }
+
+    private func rebindReloadedNotes(in navigation: inout CodeNavigation, previous: CodeNavigation?) {
+        var oldRows: [Int: (id: CodeNavigation.RowID, line: DiffLine)] = [:]
+        var newRows: [Int: CodeNavigation.RowID] = [:]
+        for (hunk, change) in navigation.hunks.enumerated() {
+            for (offset, line) in change.lines.enumerated() {
+                let id = CodeNavigation.RowID.change(hunk: hunk, offset: offset)
+                if let number = line.oldLineNumber { oldRows[number] = (id, line) }
+                if let number = line.newLineNumber { newRows[number] = id }
+            }
+        }
+        var previousOldText: [Int: String] = [:]
+        for line in (previous?.hunks ?? []).lazy.flatMap(\.lines) {
+            if let number = line.oldLineNumber { previousOldText[number] = line.displayText }
+        }
+
+        func anchorText(_ anchor: SteeringAnchor, fileLines: [String], oldText: (Int) -> String?) -> [String]? {
+            guard case let .lines(start, end, _, side) = anchor, start > 0, end >= start else { return nil }
+            if side == .old {
+                guard end - start < max(previousOldText.count, oldRows.count) else { return nil }
+                let lines = (start...end).compactMap(oldText)
+                return lines.count == end - start + 1 ? lines : nil
+            }
+            guard end <= fileLines.count else { return nil }
+            return Array(fileLines[(start - 1)..<end])
+        }
+
+        func row(for anchor: SteeringAnchor?) -> CodeNavigation.RowID? {
+            guard case let .lines(start, end, symbol, side) = anchor,
+                  start > 0, end >= start else { return nil }
+            if side == .old {
+                guard end - start < oldRows.count, (start...end).allSatisfy({ oldRows[$0] != nil }),
+                      let last = oldRows[end],
+                      last.line.kind == .deletion else { return nil }
+                return last.id
+            }
+            guard end <= navigation.fileLines.count else { return nil }
+            if let symbol, let syntax = preview?.syntax, !syntax.symbols.isEmpty,
+               syntax.symbol(at: start) != symbol || syntax.symbol(at: end) != symbol {
+                return nil
+            }
+            return navigation.isDiff ? newRows[end] ?? .file(end) : .file(end)
+        }
+
+        for note in queue.notes where isNoteInCurrentCandidate(noteID: note.id, path: note.path) {
+            guard case .lines = note.anchor else { continue }
+            // A line number can remain valid after its original text has been deleted or moved.
+            let originalText = displacedAnchorText[note.id] ??
+                previous.flatMap { anchorText(note.anchor, fileLines: $0.fileLines) { previousOldText[$0] } }
+            let currentText = anchorText(note.anchor, fileLines: navigation.fileLines) { oldRows[$0]?.line.displayText }
+            let rebound = originalText == nil || originalText == currentText ? row(for: note.anchor) : nil
+            noteRows[note.id] = rebound
+            if rebound == nil {
+                displacedNoteIDs.insert(note.id)
+                displacedAnchorText[note.id] = originalText
+            } else {
+                displacedNoteIDs.remove(note.id)
+                displacedAnchorText[note.id] = nil
+            }
+        }
+        if let draft = queue.draft, isNoteInCurrentCandidate(noteID: draft.id, path: draft.path),
+           case .lines = draft.anchor {
+            let originalText = displacedAnchorText[draft.id] ??
+                previous.flatMap { anchorText(draft.anchor, fileLines: $0.fileLines) { previousOldText[$0] } }
+            let currentText = anchorText(draft.anchor, fileLines: navigation.fileLines) { oldRows[$0]?.line.displayText }
+            let rebound = originalText == nil || originalText == currentText ? row(for: draft.anchor) : nil
+            if let rebound {
+                if case let .file(line) = rebound {
+                    expandFold(containing: line, in: &navigation)
+                }
+                if navigation.hasRow(rebound) {
+                    composerRow = rebound
+                    noteRows[draft.id] = rebound
+                    displacedNoteIDs.remove(draft.id)
+                    displacedAnchorText[draft.id] = nil
+                } else {
+                    composerRow = nil
+                    noteRows[draft.id] = nil
+                    displacedNoteIDs.insert(draft.id)
+                    displacedAnchorText[draft.id] = originalText
+                }
+            } else {
+                composerRow = nil
+                noteRows[draft.id] = nil
+                displacedNoteIDs.insert(draft.id)
+                displacedAnchorText[draft.id] = originalText
+            }
         }
     }
 
@@ -349,6 +541,7 @@ final class HUDSession {
         } else {
             navigation?.toggleMode()
         }
+        refreshSearch()
         scrollRequest += 1
     }
 
@@ -357,6 +550,7 @@ final class HUDSession {
         if showsPreview || navigation?.isDiff == true { finishDraft() }
         showsPreview = false
         if navigation?.isDiff == true { navigation?.toggleMode() }
+        refreshSearch()
         scrollRequest += 1
     }
 
@@ -365,6 +559,7 @@ final class HUDSession {
         if showsPreview || navigation?.isDiff == false { finishDraft() }
         showsPreview = false
         if navigation?.isDiff == false { navigation?.toggleMode() }
+        refreshSearch()
         scrollRequest += 1
     }
 
@@ -372,6 +567,7 @@ final class HUDSession {
         guard canPreview else { return }
         finishDraft()
         showsPreview.toggle()
+        if showsPreview { closeSearch() }
         scrollRequest += 1
     }
 
@@ -441,7 +637,201 @@ final class HUDSession {
     func toggleFold(_ row: CodeNavigation.RowID) {
         finishDraft()
         navigation?.toggleFold(row)
+        refreshSearch()
         scrollRequest += 1
+    }
+
+    func openSearch() {
+        guard document != nil, usesCode else { return }
+        isSearching = true
+        searchFocusRequest += 1
+    }
+
+    func closeSearch() {
+        isSearching = false
+        isSearchFieldFocused = false
+        searchQuery = ""
+        searchMatches = []
+        searchIndicesByRow = [:]
+        activeSearchMatchIndex = 0
+    }
+
+    func updateSearchQuery(_ query: String) {
+        searchQuery = query
+        activeSearchMatchIndex = 0
+        refreshSearch(preservingMatch: false)
+        revealSearchMatch()
+    }
+
+    private func refreshSearch(preservingMatch: Bool = true) {
+        guard isSearching, let navigation else { return }
+        let previous = preservingMatch && searchMatches.indices.contains(activeSearchMatchIndex)
+            ? searchMatches[activeSearchMatchIndex] : nil
+        var matches: [SearchMatch] = []
+        if !searchQuery.isEmpty {
+            func scan(_ text: String, rowID: CodeNavigation.RowID, line: Int?,
+                      side: DiffSide?, fold: ClosedRange<Int>? = nil) {
+                let source = text as NSString
+                var start = 0
+                while start < source.length {
+                    let range = source.range(of: searchQuery, options: [.caseInsensitive, .literal],
+                                             range: NSRange(location: start, length: source.length - start))
+                    guard range.location != NSNotFound else { break }
+                    matches.append(SearchMatch(rowID: rowID, lineNumber: line, side: side,
+                                               range: range, foldedRange: fold))
+                    start = NSMaxRange(range)
+                }
+            }
+            for row in navigation.rows {
+                if case let .fold(range) = row.id, !navigation.isExpanded(row.id) {
+                    for line in range {
+                        let text = navigation.fileLines[line - 1]
+                        scan(text.last == "\r" ? String(text.dropLast()) : text,
+                             rowID: .file(line), line: line, side: nil, fold: range)
+                    }
+                } else if let line = row.line {
+                    let side: DiffSide? = switch line.kind {
+                    case .addition: .new
+                    case .deletion: .old
+                    case .context: nil
+                    }
+                    scan(line.displayText, rowID: row.id, line: row.lineNumber, side: side)
+                }
+            }
+        }
+        searchMatches = matches
+        searchIndicesByRow = Dictionary(grouping: matches.indices, by: { matches[$0].rowID })
+        activeSearchMatchIndex = previous.flatMap { previous in
+            matches.firstIndex { $0.rowID == previous.rowID && $0.range == previous.range }
+        } ?? 0
+    }
+
+    func searchHighlights(for row: CodeNavigation.RowID, side: DiffSide?) -> [(range: NSRange, active: Bool)] {
+        (searchIndicesByRow[row] ?? []).compactMap { index in
+            let match = searchMatches[index]
+            guard side == nil || match.side == nil || match.side == side else { return nil }
+            return (match.range, index == activeSearchMatchIndex)
+        }
+    }
+
+    func nextSearchMatch() { moveSearchMatch(by: 1) }
+    func previousSearchMatch() { moveSearchMatch(by: -1) }
+
+    private func moveSearchMatch(by offset: Int) {
+        guard !searchMatches.isEmpty else { return }
+        activeSearchMatchIndex = (activeSearchMatchIndex + offset + searchMatches.count) % searchMatches.count
+        revealSearchMatch()
+    }
+
+    private func revealSearchMatch() {
+        guard searchMatches.indices.contains(activeSearchMatchIndex), var navigation else { return }
+        let match = searchMatches[activeSearchMatchIndex]
+        if let range = match.foldedRange, !navigation.isExpanded(.fold(range)) {
+            navigation.toggleFold(.fold(range))
+            for index in searchMatches.indices where searchMatches[index].foldedRange == range {
+                searchMatches[index].foldedRange = nil
+            }
+        }
+        navigation.select(match.rowID, extending: false)
+        self.navigation = navigation
+        scrollRequest += 1
+    }
+
+    private func expandFold(containing line: Int, in navigation: inout CodeNavigation) {
+        if let fold = navigation.rows.first(where: {
+            guard case let .fold(range) = $0.id else { return false }
+            return range.contains(line) && !navigation.isExpanded($0.id)
+        }) {
+            navigation.expand(fold.id)
+        }
+    }
+
+    var quickSwitcherItems: [QuickSwitcherItem] {
+        var items = inboxItems.map { item in
+            let origin = [item.server ?? "Local", item.sessionID].compactMap { $0 }.joined(separator: " · ")
+            let question = item.question?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = question.isEmpty ? origin : "\(origin) · \(item.label)"
+            let status = [(item.isExpired ? "Expired" : nil), (item.hasParkedDraft ? "Parked" : nil)]
+                .compactMap { $0 }.joined(separator: " · ")
+            return QuickSwitcherItem(id: .inbox(item.id), title: question.isEmpty ? item.label : question,
+                                     detail: detail, status: status.isEmpty ? nil : status)
+        }
+        items += candidates.enumerated().map { index, candidate in
+            QuickSwitcherItem(id: .candidate(index), title: candidateLabel(candidate), detail: candidate.resolvedPath)
+        }
+        if document != nil, let symbols = preview?.syntax.symbols {
+            items += symbols.enumerated().map { index, symbol in
+                QuickSwitcherItem(id: .symbol(index), title: symbol.name, detail: "Line \(symbol.lines.lowerBound)")
+            }
+        }
+        let query = switcherQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return items }
+        return items.enumerated().compactMap { index, item -> (index: Int, score: Int, item: QuickSwitcherItem)? in
+            let score = [item.title, item.detail, item.status ?? ""].compactMap {
+                Self.switcherScore(query, in: $0.lowercased())
+            }.max()
+            return score.map { (index, $0, item) }
+        }.sorted { lhs, rhs in
+            lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score > rhs.score
+        }.map(\.item)
+    }
+
+    private static func switcherScore(_ query: String, in text: String) -> Int? {
+        if text.hasPrefix(query) { return 3 }
+        if text.contains(query) { return 2 }
+        var remaining = query[...]
+        for character in text where character == remaining.first {
+            remaining = remaining.dropFirst()
+            if remaining.isEmpty { return 1 }
+        }
+        return nil
+    }
+
+    func toggleSwitcher() {
+        if isSwitcherOpen {
+            closeSwitcher()
+        } else {
+            switcherQuery = ""
+            isSwitcherOpen = true
+        }
+    }
+
+    func closeSwitcher() {
+        isSwitcherOpen = false
+    }
+
+    func moveSwitcherSelection(by offset: Int) {
+        let count = quickSwitcherItems.count
+        guard count > 0 else { return }
+        let current = min(switcherSelectionIndex, count - 1)
+        switcherSelectionIndex = (current + offset + count) % count
+    }
+
+    func activateSwitcherSelection() {
+        let items = quickSwitcherItems
+        guard !items.isEmpty else { return }
+        activateSwitcherItem(items[min(switcherSelectionIndex, items.count - 1)].id)
+    }
+
+    func activateSwitcherItem(_ id: QuickSwitcherItem.ID) {
+        closeSwitcher()
+        switch id {
+        case let .inbox(id):
+            onSelectInboxItem?(id)
+        case let .candidate(index):
+            selectCandidate(index)
+        case let .symbol(index):
+            guard let symbols = preview?.syntax.symbols, symbols.indices.contains(index),
+                  var navigation else { return }
+            let line = symbols[index].lines.lowerBound
+            expandFold(containing: line, in: &navigation)
+            guard let row = navigation.rows.first(where: { $0.line?.newLineNumber == line }) else { return }
+            navigation.select(row.id, extending: false)
+            self.navigation = navigation
+            showsPreview = false
+            refreshSearch()
+            scrollRequest += 1
+        }
     }
 
     private func finishDraft() {
@@ -497,14 +887,15 @@ final class HUDSession {
         onCompleteReview = nil
         queue = SteeringQueue()
         completion(.dismissed, [])
+        close?()
     }
 
     private func completeReview(_ decision: ReviewDecision) {
         guard let completion = onCompleteReview else { return }
         onCompleteReview = nil
         let notes = queue.flush()
-        close?()
         completion(decision, notes)
+        close?()
     }
 
     func submit() {
@@ -525,9 +916,66 @@ final class HUDSession {
     func handleKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let isReturn = [36, 76].contains(event.keyCode)
+        let key = event.charactersIgnoringModifiers
         if event.keyCode == 53 {
-            abortOrDismiss()
+            if isSwitcherOpen {
+                closeSwitcher()
+            } else if isSearching {
+                closeSearch()
+            } else if showsInboxPopover {
+                showsInboxPopover = false
+            } else if review != nil, modifiers.contains(.shift) {
+                dismissReview()
+            } else if review != nil, onParkReview != nil {
+                parkReview()
+            } else {
+                abortOrDismiss()
+            }
             return true
+        }
+        if modifiers == [.command], key?.lowercased() == "k" {
+            toggleSwitcher()
+            return true
+        }
+        if isSwitcherOpen {
+            guard modifiers.isEmpty else { return false }
+            switch event.keyCode {
+            case 125: moveSwitcherSelection(by: 1)
+            case 126: moveSwitcherSelection(by: -1)
+            case 36, 76: activateSwitcherSelection()
+            default: return false
+            }
+            return true
+        }
+        if modifiers == [.command] {
+            switch key?.lowercased() {
+            case "f" where document != nil && usesCode:
+                openSearch()
+                return true
+            case "j" where canJumpToOrigin:
+                onJumpToOrigin?(activeInboxID)
+                return true
+            case "r" where canReloadDocument:
+                onReloadDocument?()
+                return true
+            default: break
+            }
+        }
+        let typing = event.window?.firstResponder is NSTextView || isSearchFieldFocused
+        if !typing, webBrowser?.hasFocus != true, modifiers.isEmpty,
+           key == "/", document != nil, usesCode {
+            openSearch()
+            return true
+        }
+        if isSearching, modifiers.isEmpty || modifiers == [.shift] {
+            if isSearchFieldFocused, isReturn {
+                if modifiers.contains(.shift) { previousSearchMatch() } else { nextSearchMatch() }
+                return true
+            }
+            if !typing, key?.lowercased() == "n" {
+                if key == "N" || modifiers.contains(.shift) { previousSearchMatch() } else { nextSearchMatch() }
+                return true
+            }
         }
         if modifiers == [.command], event.charactersIgnoringModifiers == "," {
             onOpenSettings?()
@@ -570,6 +1018,7 @@ final class HUDSession {
             }
         }
         if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) { return false }
+        if isSearchFieldFocused { return false }
         if queue.draft != nil {
             if isReturn && !modifiers.contains(.shift) {
                 queue.commit()

@@ -137,8 +137,8 @@ glance review --base main --question "Ready to merge?" --wait --json
 glance open --literal-path 'fixture:12'
 
 # Blocking human-in-the-loop review gate with inline agent callouts
-glance review src/store.ts:56-70 tests/store.test.ts \
-  --callout 'src/store.ts:58-64:warn:Atomic rename fallback on cross-device links' \
+glance review src/store.ts:56 tests/store.test.ts \
+  --callout 'src/store.ts:56-70:warn:Atomic rename fallback on cross-device links' \
   --question "Approve atomic write refactor?" \
   --actions approve,request-changes \
   --wait --json
@@ -157,6 +157,8 @@ glance status
 glance ping
 glance close
 ```
+
+Add `--text` to the status command for readable output with HUD timings and the last delivery.
 
 ---
 

@@ -260,7 +260,8 @@ struct CodeRowPresentation {
         .help(expanded ? "Collapse unchanged lines (Space)" : "Expand unchanged lines (Space)")
     }
 
-    func highlightedText(_ line: DiffLine, id: CodeNavigation.RowID, ranges: [NSRange]) -> Text {
+    func highlightedText(_ line: DiffLine, id: CodeNavigation.RowID, ranges: [NSRange],
+                         side: DiffSide? = nil) -> Text {
         let displayText = line.displayText
         var syntax: NSAttributedString?
         if let number = line.newLineNumber, number > 0, session.code.indices.contains(number - 1) {
@@ -269,13 +270,15 @@ struct CodeRowPresentation {
             syntax = session.deletedCode[id]
         }
         if let candidate = syntax, !candidate.string.utf16.elementsEqual(displayText.utf16) { syntax = nil }
-        if syntax == nil, ranges.isEmpty { return Text(verbatim: displayText) }
+        let search = session.searchHighlights(for: id, side: side)
+        if syntax == nil, ranges.isEmpty, search.isEmpty { return Text(verbatim: displayText) }
 
         let source = displayText as NSString
         let bounds = NSRange(location: 0, length: source.length)
         let styled = syntax ?? NSAttributedString(string: displayText)
         let attributes: NSAttributedString
-        if ranges.isEmpty {
+        let searchHighlight = NSAttributedString.Key("GlanceSearchHighlight")
+        if ranges.isEmpty, search.isEmpty {
             attributes = styled
         } else {
             let combined = NSMutableAttributedString(attributedString: styled)
@@ -283,6 +286,12 @@ struct CodeRowPresentation {
                 let clipped = NSIntersectionRange(bounds, range)
                 if clipped.length > 0 {
                     combined.addAttribute(Self.inlineChanged, value: true, range: clipped)
+                }
+            }
+            for match in search {
+                let clipped = NSIntersectionRange(bounds, match.range)
+                if clipped.length > 0 {
+                    combined.addAttribute(searchHighlight, value: match.active, range: clipped)
                 }
             }
             attributes = combined
@@ -315,6 +324,9 @@ struct CodeRowPresentation {
                 span.foregroundColor = Color(nsColor: resolved)
             }
             if attrs[Self.inlineChanged] != nil { span.backgroundColor = emphasis }
+            if let active = attrs[searchHighlight] as? Bool {
+                span.backgroundColor = Color.yellow.opacity(active ? (isDark ? 0.56 : 0.68) : (isDark ? 0.23 : 0.33))
+            }
             text.append(span)
         }
         return Text(text)
@@ -365,19 +377,7 @@ struct CodeRowPresentation {
 
     @ViewBuilder
     func rowNotes(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat, inset: CGFloat) -> some View {
-        let notes = session.queue.notes.filter { note in
-            guard note.path == session.document?.resolvedPath,
-                  case let .lines(_, end, _, side) = note.anchor else { return false }
-            if let original = session.noteRows[note.id], navigation.hasRow(original) {
-                return original == row.id
-            }
-            if side == .old {
-                return end == line.oldLineNumber && line.kind == .deletion
-            }
-            return end == line.newLineNumber ||
-                (end == line.oldLineNumber && line.kind == .deletion &&
-                 !navigation.rows.contains { $0.line?.newLineNumber == end })
-        }
+        let notes = notes(for: row, line: line)
         if !notes.isEmpty || (session.composerRow == row.id && session.queue.draft != nil) {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(notes) { note in
@@ -391,6 +391,23 @@ struct CodeRowPresentation {
             .frame(width: max(120, width - inset - 13), alignment: .leading)
             .padding(.leading, inset)
             .padding(.vertical, 4)
+        }
+    }
+
+    func notes(for row: CodeNavigation.Row, line: DiffLine) -> [SteeringNote] {
+        session.queue.notes.filter { note in
+            guard session.isNoteInCurrentCandidate(noteID: note.id, path: note.path),
+                  !session.displacedNoteIDs.contains(note.id),
+                  case let .lines(_, end, _, side) = note.anchor else { return false }
+            if let original = session.noteRows[note.id], navigation.hasRow(original) {
+                return original == row.id
+            }
+            if side == .old {
+                return end == line.oldLineNumber && line.kind == .deletion
+            }
+            return end == line.newLineNumber ||
+                (end == line.oldLineNumber && line.kind == .deletion &&
+                 !navigation.rows.contains { $0.line?.newLineNumber == end })
         }
     }
 }

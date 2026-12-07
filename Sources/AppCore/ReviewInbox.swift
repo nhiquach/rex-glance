@@ -21,6 +21,8 @@ public struct ReviewInbox {
 
     // A completed program stays resolved for the duration of its current waiting state.
     private var resolvedPrograms: Set<Program> = []
+    private var cursorID: UUID?
+    private var nextIndexAfterRemoval: Int?
 
     public init() {}
 
@@ -35,9 +37,53 @@ public struct ReviewInbox {
         return next
     }
 
+    public mutating func nextItem(after currentID: UUID?) -> InboxItem? {
+        guard !items.isEmpty else { return nil }
+        let index: Int
+        if let currentID, let current = items.firstIndex(where: { $0.id == currentID }) {
+            index = (current + 1) % items.count
+        } else if let currentID, currentID == cursorID, let nextIndexAfterRemoval {
+            index = nextIndexAfterRemoval % items.count
+        } else {
+            index = 0
+        }
+        setTraversalCursor(items[index].id)
+        return items[index]
+    }
+
+    mutating func setTraversalCursor(_ id: UUID) {
+        cursorID = id
+        nextIndexAfterRemoval = nil
+    }
+
+    public mutating func update(id: UUID, _ change: (inout InboxItem) -> Void) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        change(&items[index])
+    }
+
+    mutating func recordDelivery(for item: InboxItem, outcome: DeliveryOutcome) -> UUID {
+        if let index = items.firstIndex(where: { Self.matches($0, item) }) {
+            items[index].lastDelivery = outcome
+            return items[index].id
+        }
+        var recoverable = item
+        recoverable.lastDelivery = outcome
+        items.append(recoverable)
+        return recoverable.id
+    }
+
     public mutating func remove(id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         if let program = Program(items[index]) { resolvedPrograms.insert(program) }
+        remove(at: index)
+    }
+
+    private mutating func remove(at index: Int) {
+        if items[index].id == cursorID {
+            nextIndexAfterRemoval = index
+        } else if let nextIndexAfterRemoval, index < nextIndexAfterRemoval {
+            self.nextIndexAfterRemoval = nextIndexAfterRemoval - 1
+        }
         items.remove(at: index)
     }
 
@@ -47,12 +93,21 @@ public struct ReviewInbox {
         let waiting = statuses.filter { item in
             Program(item).map { !resolvedPrograms.contains($0) } ?? true
         }
-        items = items.compactMap { existing in
-            guard existing.kind == .programStatus else { return existing }
-            guard var updated = waiting.first(where: { Self.matches(existing, $0) }) else { return nil }
+        for index in items.indices.reversed() {
+            let existing = items[index]
+            guard existing.kind == .programStatus else { continue }
+            guard var updated = waiting.first(where: { Self.matches(existing, $0) }) else {
+                if existing.lastDelivery?.isRecoverableFailure != true { remove(at: index) }
+                continue
+            }
             updated.id = existing.id
             updated.createdAt = existing.createdAt
-            return updated
+            updated.deadlineAt = existing.deadlineAt ?? updated.deadlineAt
+            updated.hasParkedDraft = existing.hasParkedDraft || updated.hasParkedDraft
+            updated.isExpired = existing.isExpired || updated.isExpired
+            updated.lastDelivery = existing.lastDelivery ?? updated.lastDelivery
+            if updated.isExpired { updated.status = "expired" }
+            items[index] = updated
         }
         for item in waiting { enqueue(item) }
     }

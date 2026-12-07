@@ -189,9 +189,11 @@ public enum DeliveryOutcome: Codable, Sendable, Equatable {
         switch self {
         case let .rpcReturned(_, decision):
             return "Returned \(decision.rawValue) directly to waiting agent"
-        case let .rexBlockSent(server, _, blockID, _):
-            let host = server.map { "\($0) · " } ?? ""
-            return "Delivered to Rex block \(host)\(blockID)"
+        case let .rexBlockSent(server, sessionID, blockID, _):
+            let origin = [server, sessionID, blockID]
+                .compactMap { $0?.isEmpty == false ? $0 : nil }
+                .joined(separator: " · ")
+            return "Delivered to Rex block \(origin)"
         case let .clipboardFallback(reason, _):
             return "Copied to clipboard only (\(reason))"
         case let .cropUploadFailed(server, failedCount, detail):
@@ -841,6 +843,7 @@ public protocol HUDPresenting: AnyObject {
     var onBindNote: (@MainActor (UUID, String) -> Void)? { get set }
     var onOpenSettings: (@MainActor () -> Void)? { get set }
     var onParkReview: (@MainActor (UUID) -> Void)? { get set }
+    var onDismissLoadingReview: (@MainActor (UUID) -> Void)? { get set }
     var onSelectInboxItem: (@MainActor (UUID) -> Void)? { get set }
     var onJumpToOrigin: (@MainActor (UUID?) -> Void)? { get set }
     var onReloadDocument: (@MainActor () -> Void)? { get set }
@@ -868,6 +871,7 @@ public protocol HUDPresenting: AnyObject {
     @discardableResult
     func parkActiveReview() -> Bool
     func hasParkedState(for reviewID: UUID) -> Bool
+    func hasParkedDraft(for reviewID: UUID) -> Bool
     func clearParkedState(for reviewID: UUID)
     func markReviewExpired(_ reviewID: UUID)
     func updateInboxItems(_ items: [InboxItem], activeID: UUID?)
@@ -892,6 +896,11 @@ public extension HUDPresenting {
     }
 
     var onParkReview: (@MainActor (UUID) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onDismissLoadingReview: (@MainActor (UUID) -> Void)? {
         get { nil }
         set {}
     }
@@ -927,6 +936,8 @@ public extension HUDPresenting {
     func parkActiveReview() -> Bool { false }
 
     func hasParkedState(for reviewID: UUID) -> Bool { false }
+
+    func hasParkedDraft(for reviewID: UUID) -> Bool { hasParkedState(for: reviewID) }
 
     func clearParkedState(for reviewID: UUID) {}
 

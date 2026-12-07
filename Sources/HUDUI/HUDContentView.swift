@@ -3,12 +3,27 @@ import GlanceCore
 import SwiftUI
 
 struct HUDContentView: View {
-    let session: HUDSession
+    @Bindable var session: HUDSession
 
     var body: some View {
+        mainContent
+            .allowsHitTesting(!session.isSwitcherOpen)
+            .accessibilityHidden(session.isSwitcherOpen)
+            .overlay(alignment: .top) {
+                if session.isSwitcherOpen {
+                    Color.black.opacity(0.22)
+                        .onTapGesture(perform: session.closeSwitcher)
+                        .accessibilityHidden(true)
+                    QuickSwitcherView(session: session)
+                }
+            }
+    }
+
+    private var mainContent: some View {
         VStack(spacing: 0) {
             header
             if let review = session.review { reviewBanner(review) }
+            if let notice = session.deliveryNotice { deliveryBanner(notice) }
             if session.candidates.count > 1 { candidateStrip }
             Divider()
             Group {
@@ -32,7 +47,15 @@ struct HUDContentView: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, 4)
                 }
-                if session.isComposing(.file) {
+                displacedNotes
+                if session.isComposing(.file) || hasUnplacedLineDraft {
+                    if let draft = session.queue.draft, session.displacedNoteIDs.contains(draft.id) {
+                        Label("Draft anchor displaced — line changed on reload", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                    }
                     InlineSteeringComposer(session: session)
                         .padding(10)
                 }
@@ -94,6 +117,39 @@ struct HUDContentView: View {
                                action: session.togglePreview)
                 }
             }
+            if session.usesCode, session.document != nil {
+                headerButton("Find in code (⌘F)", icon: "magnifyingglass", action: session.openSearch)
+            }
+            if session.canReloadDocument {
+                headerButton("Reload document (⌘R)", icon: "arrow.clockwise") { session.onReloadDocument?() }
+            }
+            if session.canJumpToOrigin {
+                headerButton("Jump to origin (⌘J)", icon: "arrow.up.right.square") {
+                    session.onJumpToOrigin?(session.activeInboxID)
+                }
+            }
+            if !session.inboxItems.isEmpty {
+                Button {
+                    session.showsInboxPopover.toggle()
+                } label: {
+                    Label("\(session.inboxItems.count)", systemImage: "tray.full")
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Review inbox, \(session.inboxItems.count) items")
+                .help("Review inbox")
+                .popover(isPresented: $session.showsInboxPopover) {
+                    ReviewInboxPopoverView(items: session.inboxItems, activeID: session.activeInboxID,
+                        onSelect: { id in
+                            session.showsInboxPopover = false
+                            session.onSelectInboxItem?(id)
+                        }, onJump: { id in
+                            session.showsInboxPopover = false
+                            session.onJumpToOrigin?(id)
+                        })
+                }
+            }
             if session.onToggleExpand != nil {
                 Button(action: { session.onToggleExpand?() }) {
                     Image(systemName: session.isExpanded
@@ -118,6 +174,7 @@ struct HUDContentView: View {
                 .help("Settings (⌘,)")
                 .accessibilityLabel("Settings")
             }
+            let parksOnClose = session.onParkReview != nil || session.isLoadingReview
             Button(action: { session.close?() }) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
@@ -125,7 +182,8 @@ struct HUDContentView: View {
                     .background(.primary.opacity(0.07), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(session.review == nil ? "Close preview" : "Dismiss review")
+            .help(parksOnClose ? "Park review (Esc)" : "Close preview (Esc)")
+            .accessibilityLabel(parksOnClose ? "Park review" : "Close preview")
         }
         .font(.system(size: 11))
         .padding(.horizontal, 12)
@@ -134,40 +192,64 @@ struct HUDContentView: View {
     }
 
     private func reviewBanner(_ review: ReviewContext) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Agent Review")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.primary.opacity(0.07), in: Capsule())
-                if let question = review.question, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(question)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(question)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(review.originLabel ?? "Agent Review")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                        if session.isReviewExpired {
+                            expiredBadge
+                        } else if let deadline = review.deadlineAt {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                if context.date >= deadline {
+                                    expiredBadge
+                                } else {
+                                    Text(deadline, style: .timer)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityLabel(Text("Time remaining") + Text(" ") + Text(deadline, style: .timer))
+                                }
+                            }
+                            .font(.caption)
+                            .fixedSize()
+                        }
+                    }
+                    if let question = review.question, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(question)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(question)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 7) {
+                Button("Park (Esc)", action: session.parkReview)
+                Button("Dismiss (⇧Esc)", action: session.dismissReview)
+                Spacer(minLength: 4)
+                if review.actions.contains(.requestChanges) {
+                    ReviewRequestChangesButton(session: session)
+                }
+                if review.actions.contains(.approve) {
+                    Button("Approve (⌘⇧A)", action: session.approveReview)
+                        .fontWeight(.semibold)
+                        .buttonStyle(.bordered)
+                        .tint(.green)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Approve review (Command–Shift–A)")
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if review.actions.contains(.requestChanges) {
-                ReviewRequestChangesButton(session: session)
-            }
-            if review.actions.contains(.approve) {
-                Button("Approve (⌘⇧A)", action: session.approveReview)
-                    .fontWeight(.semibold)
-                    .buttonStyle(.bordered)
-                    .tint(.green)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("Approve review (Command–Shift–A)")
-            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -179,6 +261,63 @@ struct HUDContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+    }
+
+    private var expiredBadge: some View {
+        Text("Expired — draft preserved")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .fixedSize()
+    }
+
+    private func headerButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).labelStyle(.iconOnly)
+        }
+        .buttonStyle(.plain)
+        .help(title)
+    }
+
+    private func deliveryBanner(_ notice: DeliveryOutcome) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.isRecoverableFailure ? "exclamationmark.triangle" : "checkmark.circle")
+                .foregroundStyle(notice.isRecoverableFailure ? Color.orange : Color.green)
+                .accessibilityHidden(true)
+            Text(notice.summary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            if case let .clipboardFallback(_, payload) = notice {
+                Button("Copy Payload") { session.onCopyRecoverablePayload?(payload) }
+                    .controlSize(.small)
+            }
+            headerButton("Dismiss delivery notice", icon: "xmark") { session.deliveryNotice = nil }
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 7)
+    }
+
+    private var hasUnplacedLineDraft: Bool {
+        guard session.composerRow == nil, let draft = session.queue.draft,
+              case .lines = draft.anchor else { return false }
+        return session.isComposing(draft.anchor)
+    }
+
+    private var displacedNotes: some View {
+        ForEach(session.displacedNotes) { note in
+            HStack(spacing: 7) {
+                InlineNoteBadge(note: note) { session.edit(note) }
+                Label("Anchor displaced", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 4)
+        }
     }
 
     private var candidateStrip: some View {
@@ -237,10 +376,13 @@ struct HUDContentView: View {
             } else if session.showsPreview, let markdown = session.preview?.markdown {
                 MarkdownPreviewView(markdown: markdown)
             } else if let navigation = session.navigation {
-                if session.usesSplitDiff {
-                    SplitDiffView(session: session, navigation: navigation)
-                } else {
-                    CodeDiffView(session: session, navigation: navigation)
+                VStack(spacing: 0) {
+                    if session.isSearching { ReviewSearchBar(session: session) }
+                    if session.usesSplitDiff {
+                        SplitDiffView(session: session, navigation: navigation)
+                    } else {
+                        CodeDiffView(session: session, navigation: navigation)
+                    }
                 }
             } else {
                 HUDStatusView(icon: nil, title: "Preparing preview…", detail: nil)

@@ -30,6 +30,7 @@ private final class PanelContent {
     var appearance = HUDAppearanceSettings()
     var palette: RexThemePalette?
     var resolvedIsDark = true
+    var status: String?
 }
 
 private struct PanelRootView: View {
@@ -42,6 +43,22 @@ private struct PanelRootView: View {
                 .environment(\.glanceAppearance, content.appearance)
                 .environment(\.glancePalette, content.palette)
                 .preferredColorScheme(content.resolvedIsDark ? .dark : .light)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if let status = content.status {
+                        HStack {
+                            Image(systemName: "exclamationmark.circle")
+                            Text(status)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button("Close", systemImage: "xmark") { content.status = nil }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                        }
+                        .font(.callout)
+                        .padding(10)
+                        .background(.regularMaterial)
+                    }
+                }
         }
     }
 }
@@ -72,13 +89,26 @@ public final class HUDWindowController: HUDPresenting {
     private var panel: GlancePanel?
     private var effectView: NSVisualEffectView?
     private var anchor: CGRect?
+    private var parkedSessions: [UUID: HUDSession] = [:]
+    private var inboxItems: [InboxItem] = []
+    private var activeInboxID: UUID?
+    private var managesReviewLifecycle = false
     public var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     public var onBindNote: (@MainActor (UUID, String) -> Void)?
     public var onOpenSettings: (@MainActor () -> Void)?
+    public var onParkReview: (@MainActor (UUID) -> Void)?
+    public var onDismissLoadingReview: (@MainActor (UUID) -> Void)?
+    public var onSelectInboxItem: (@MainActor (UUID) -> Void)?
+    public var onJumpToOrigin: (@MainActor (UUID?) -> Void)?
+    public var onReloadDocument: (@MainActor () -> Void)?
+    public var onCopyRecoverablePayload: (@MainActor (String) -> Void)?
+    public var onFirstSelectableReady: (@MainActor (String, String?) -> Void)?
 
     public init() {}
 
     public var isVisible: Bool { panel?.isVisible == true }
+    var activeSession: HUDSession? { content.session }
+    var statusNotice: String? { content.status }
 
     public func applyAppearance(_ appearance: HUDAppearanceSettings) {
         content.appearance = appearance
@@ -119,7 +149,11 @@ public final class HUDWindowController: HUDPresenting {
 
     public func showError(_ message: String, anchorFrame: CGRect?) {
         let session = startSessionIfNeeded()
-        session.fail(message)
+        if session.document != nil {
+            content.status = message
+        } else {
+            session.fail(message)
+        }
         showPanel(over: anchorFrame)
     }
 
@@ -146,25 +180,96 @@ public final class HUDWindowController: HUDPresenting {
         onSelectCandidate: @escaping @Sendable (ExtractedCandidate) -> Void,
         onCompleteReview: @escaping @Sendable (ReviewDecision, [SteeringNote]) -> Void
     ) {
-        let session = reviewSession(for: review)
+        let session = activateReviewSession(for: review)
         session.onSelect = onSelectCandidate
         session.onCompleteReview = onCompleteReview
-        session.present(document)
+        let restoring = session.document == document
+        if !restoring { session.present(document) }
         showPanel(over: anchorFrame)
+        if restoring { reportRestoredSelection(in: session, document: document) }
     }
 
     public func dismiss() {
         guard let session = content.session else { return }
-        panel?.rememberSize()
-        anchor = nil
-        panel?.handleKey = nil
-        panel?.orderOut(nil)
-        content.session = nil
+        if (managesReviewLifecycle || session.review == nil), parkActiveReview() { return }
+        hidePanel()
         if session.review != nil {
             session.dismissReview()
         } else {
             session.onDismiss?()
         }
+    }
+
+    @discardableResult
+    public func parkActiveReview() -> Bool {
+        guard let session = content.session else { return false }
+        let loadingID = inboxItems.first {
+            $0.id == activeInboxID && $0.kind == .reviewRequest
+        }?.id
+        guard let id = session.review?.reviewID ?? loadingID else { return false }
+        if session.review != nil {
+            parkedSessions[id] = session
+        }
+        hidePanel()
+        onParkReview?(id)
+        return true
+    }
+
+    public func hasParkedState(for reviewID: UUID) -> Bool {
+        parkedSessions[reviewID] != nil
+    }
+
+    public func hasParkedDraft(for reviewID: UUID) -> Bool {
+        let session = parkedSessions[reviewID] ?? (content.session?.review?.reviewID == reviewID ? content.session : nil)
+        guard let session else { return false }
+        return session.queue.draft != nil || !session.queue.draftText.isEmpty || !session.queue.notes.isEmpty
+    }
+
+    public func clearParkedState(for reviewID: UUID) {
+        parkedSessions.removeValue(forKey: reviewID)
+        if content.session?.review?.reviewID == reviewID {
+            content.session?.onCompleteReview = nil
+            hidePanel()
+        }
+    }
+
+    public func markReviewExpired(_ reviewID: UUID) {
+        if content.session?.review?.reviewID == reviewID {
+            content.session?.markReviewExpired()
+            content.session?.review?.actions = []
+        }
+        if let parked = parkedSessions[reviewID] {
+            parked.markReviewExpired()
+            if parked.queue.draft == nil && parked.queue.draftText.isEmpty && parked.queue.notes.isEmpty {
+                parkedSessions.removeValue(forKey: reviewID)
+            }
+        }
+    }
+
+    public func updateInboxItems(_ items: [InboxItem], activeID: UUID?) {
+        inboxItems = items
+        activeInboxID = activeID
+        content.session?.inboxItems = items
+        content.session?.activeInboxID = activeID
+    }
+
+    public func updateDeliveryNotice(_ outcome: DeliveryOutcome?) {
+        content.session?.deliveryNotice = outcome
+    }
+
+    public func updateReloadResult(_ document: LoadedDocument) {
+        content.status = nil
+        content.session?.applyReloadedDocument(document)
+    }
+
+    private func hidePanel() {
+        panel?.rememberSize()
+        anchor = nil
+        panel?.handleKey = nil
+        panel?.orderOut(nil)
+        content.session = nil
+        content.status = nil
+        managesReviewLifecycle = false
     }
 
     func reviewSession(for review: ReviewContext) -> HUDSession {
@@ -177,17 +282,62 @@ public final class HUDWindowController: HUDPresenting {
         return session
     }
 
+    private func activateReviewSession(for review: ReviewContext) -> HUDSession {
+        if let current = content.session, current.review?.reviewID != review.reviewID {
+            if current.review != nil {
+                parkActiveReview()
+            } else if current.onDismiss != nil {
+                hidePanel()
+                current.onDismiss?()
+            }
+        }
+        if let parked = parkedSessions.removeValue(forKey: review.reviewID) {
+            content.session = parked
+        }
+        let session = startSessionIfNeeded()
+        bindCallbacks(to: session)
+        session.onParkReview = { [weak self, weak session] _ in
+            guard let self, let session, self.activeSession === session else { return }
+            self.parkActiveReview()
+        }
+        session.review = review
+        managesReviewLifecycle = true
+        return session
+    }
+
     private func startSessionIfNeeded() -> HUDSession {
         if let session = content.session { return session }
         let session = HUDSession()
-        session.onCaptureSnapshot = { [weak self] key, data in
-            self?.onCaptureSnapshot?(key, data)
+        content.session = session
+        bindCallbacks(to: session)
+        return session
+    }
+
+    private func bindCallbacks(to session: HUDSession) {
+        session.inboxItems = inboxItems
+        session.activeInboxID = activeInboxID
+        session.onCaptureSnapshot = { [weak self, weak session] key, data in
+            guard let self, let session, self.activeSession === session else { return }
+            self.onCaptureSnapshot?(key, data)
         }
-        session.onBindNote = { [weak self] id, key in
-            self?.onBindNote?(id, key)
+        session.onBindNote = { [weak self, weak session] id, key in
+            guard let self, let session, self.activeSession === session else { return }
+            self.onBindNote?(id, key)
         }
         session.onOpenSettings = { [weak self] in
             self?.onOpenSettings?()
+        }
+        session.onSelectInboxItem = { [weak self] id in self?.onSelectInboxItem?(id) }
+        session.onJumpToOrigin = { [weak self] id in self?.onJumpToOrigin?(id) }
+        session.onReloadDocument = { [weak self] in self?.onReloadDocument?() }
+        session.onCopyRecoverablePayload = { [weak self] payload in self?.onCopyRecoverablePayload?(payload) }
+        session.onFirstSelectableReady = { [weak self, weak session] kind, label in
+            guard let self, let session, self.content.session === session else { return }
+            if kind == "hunk", session.document?.target.mode == .file {
+                self.onFirstSelectableReady?("line_file_only", nil)
+            } else {
+                self.onFirstSelectableReady?(kind, label)
+            }
         }
         session.isExpanded = panel?.isExpanded ?? false
         session.onToggleExpand = { [weak self, weak session] in
@@ -196,10 +346,25 @@ public final class HUDWindowController: HUDPresenting {
         }
         session.close = { [weak self, weak session] in
             guard let self, let session, self.content.session === session else { return }
-            self.dismiss()
+            if session.review != nil && session.onCompleteReview == nil {
+                self.hidePanel()
+            } else {
+                self.dismiss()
+            }
         }
-        content.session = session
-        return session
+    }
+
+    private func reportRestoredSelection(in session: HUDSession, document: LoadedDocument) {
+        switch document.kind {
+        case .image: session.onFirstSelectableReady?("image", nil)
+        case .webURL: session.onFirstSelectableReady?("web", nil)
+        case .code, .markdown, .json:
+            guard let navigation = session.navigation else { return }
+            let label = document.diffHunks.isEmpty && document.transportUsed == .rexTransport
+                ? "Diff unavailable (file only)" : nil
+            session.onFirstSelectableReady?(navigation.isDiff ? "hunk" : "line_file_only", label)
+        case .binaryTooLarge, .binaryUnsupported: break
+        }
     }
 
     private func makePanel() -> GlancePanel {
@@ -242,8 +407,23 @@ public final class HUDWindowController: HUDPresenting {
         let panel = panel ?? makePanel()
         self.panel = panel
         updatePanelTheme()
-        panel.handleKey = { [weak session = content.session] event in
-            session?.handleKey(event) ?? false
+        panel.handleKey = { [weak self, weak session = content.session] event in
+            guard let self, let session else { return false }
+            if event.keyCode == 53, session.review == nil, self.activeInboxID != nil,
+               !session.isSwitcherOpen, !session.isSearching, !session.showsInboxPopover {
+                let loadingReviewID = self.inboxItems.first {
+                    $0.id == self.activeInboxID && $0.kind == .reviewRequest
+                }?.id
+                if event.modifierFlags.contains(.shift) {
+                    self.hidePanel()
+                    if let loadingReviewID {
+                        self.onDismissLoadingReview?(loadingReviewID)
+                    }
+                    return true
+                }
+                if self.parkActiveReview() { return true }
+            }
+            return session.handleKey(event)
         }
         anchor = anchorFrame ?? anchor
         panel.summon(over: anchor)

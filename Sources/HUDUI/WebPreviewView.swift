@@ -60,6 +60,10 @@ struct WebPreviewView: View {
         .onAppear {
             browser.onShortcut = handleShortcut
             session.webBrowser = browser
+            if session.webAnnotating, let existing = session.webSnapshot {
+                snapshot = existing
+                annotating = true
+            }
             bindElementResolver()
         }
         .onDisappear {
@@ -154,6 +158,7 @@ struct WebPreviewView: View {
     private func toggleAnnotation() {
         if annotating {
             session.finishWebAnnotation()
+            session.webAnnotating = false
             captureID = nil
             snapshotError = nil
             annotating = false
@@ -166,6 +171,7 @@ struct WebPreviewView: View {
             if browser.hasFocus { browser.webView?.window?.makeFirstResponder(nil) }
             snapshot = existing
             annotating = true
+            session.webAnnotating = true
             bindElementResolver()
             if existing == nil { startCapture() }
         }
