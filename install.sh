@@ -81,8 +81,12 @@ else
     command -v curl >/dev/null 2>&1 || die "curl is required."
     if [[ "$VERSION" == "latest" ]]; then
         log "Checking latest release for ${REPO}..."
-        TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        if [[ -z "$TAG" ]]; then
+            TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+                | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
         if [[ -z "$TAG" ]]; then
             die "No GitHub release found for ${REPO}. Re-run with --from-source to build locally."
         fi
