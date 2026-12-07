@@ -82,6 +82,7 @@ final class HUDSession {
     var preview: PreparedPreview?
     var showsPreview = false
     var wrapLines = false
+    var splitDiff = false
     var isExpanded = false
     var scrollRequest = 0
     var zoom: CGFloat = 1
@@ -104,6 +105,8 @@ final class HUDSession {
 
     var canPreview: Bool { document?.kind == .json && preview?.json != nil || document?.kind == .markdown }
     var usesCode: Bool { navigation != nil && !showsPreview }
+    var canSplitDiff: Bool { usesCode && navigation?.isDiff == true && navigation?.hunks.isEmpty == false }
+    var usesSplitDiff: Bool { canSplitDiff && splitDiff }
     var hasNotesToSubmit: Bool {
         !queue.notes.isEmpty || !queue.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -120,6 +123,7 @@ final class HUDSession {
     @ObservationIgnored var onBindNote: (@MainActor (UUID, String) -> Void)?
     @ObservationIgnored var onOpenSettings: (@MainActor () -> Void)?
     @ObservationIgnored var onToggleExpand: (() -> Void)?
+    @ObservationIgnored var resolveWebElement: ((SteeringAnchor) -> DOMElementInfo?)?
     @ObservationIgnored var close: (() -> Void)?
     @ObservationIgnored weak var webBrowser: WebBrowser?
     private var webSnapshots: [String: WebSnapshot] = [:]
@@ -365,21 +369,25 @@ final class HUDSession {
     func begin(_ anchor: SteeringAnchor, row: CodeNavigation.RowID? = nil) {
         guard let document, let key = activeCandidateKey else { return }
         let notePath: String
+        let element: DOMElementInfo?
         if case .webURL = document.kind,
-           case .imagePin = anchor, let captured = webSnapshot?.url.absoluteString {
-            notePath = captured
+           case .imagePin = anchor {
+            notePath = webSnapshot?.url.absoluteString ?? document.resolvedPath
+            element = resolveWebElement?(anchor)
         } else if case .webURL = document.kind,
-                  case .imageBox = anchor, let captured = webSnapshot?.url.absoluteString {
-            notePath = captured
+                  case .imageBox = anchor {
+            notePath = webSnapshot?.url.absoluteString ?? document.resolvedPath
+            element = resolveWebElement?(anchor)
         } else {
             notePath = document.resolvedPath
+            element = nil
         }
         if let draft = queue.draft {
             let sameCandidate = isNoteInCurrentCandidate(noteID: draft.id, path: draft.path)
             guard !sameCandidate || draft.anchor != anchor || draft.path != notePath else { return }
             queue.commit()
         }
-        queue.begin(path: notePath, anchor: anchor)
+        queue.begin(path: notePath, anchor: anchor, element: element)
         composerRow = row
         if let id = queue.draft?.id {
             noteCandidateKeys[id] = key
@@ -564,6 +572,8 @@ final class HUDSession {
             }
         case "d" where navigation != nil:
             toggleMode()
+        case "s" where canSplitDiff:
+            splitDiff.toggle()
         case "w" where usesCode:
             wrapLines.toggle()
         case "p" where !usesCode && canPreview:

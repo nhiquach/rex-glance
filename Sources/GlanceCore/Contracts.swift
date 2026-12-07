@@ -455,19 +455,86 @@ public enum SteeringAnchor: Codable, Sendable, Equatable {
     case file
 }
 
+public struct DOMRect: Codable, Sendable, Equatable, Hashable {
+    public var x: Int
+    public var y: Int
+    public var width: Int
+    public var height: Int
+
+    public init(x: Int, y: Int, width: Int, height: Int) {
+        self.x = x
+        self.y = y
+        self.width = max(0, width)
+        self.height = max(0, height)
+    }
+}
+
+public struct DOMElementInfo: Codable, Sendable, Equatable, Hashable {
+    public var tag: String
+    public var selector: String
+    public var role: String?
+    public var label: String?
+    public var text: String?
+    public var rect: DOMRect?
+
+    public init(
+        tag: String,
+        selector: String,
+        role: String? = nil,
+        label: String? = nil,
+        text: String? = nil,
+        rect: DOMRect? = nil
+    ) {
+        self.tag = tag
+        self.selector = selector
+        self.role = role
+        self.label = label
+        self.text = text
+        self.rect = rect
+    }
+
+    public var summary: String {
+        let base = selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            : selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCaption = [text, label]
+            .compactMap { $0?.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .first { !$0.isEmpty }
+        var parts: [String] = []
+        if !base.isEmpty { parts.append(base) }
+        if let caption = rawCaption {
+            let escaped = caption.replacingOccurrences(of: "\"", with: "'")
+            let clipped = escaped.count > 48 ? String(escaped.prefix(47)) + "…" : escaped
+            parts.append("\"\(clipped)\"")
+        } else if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
+            parts.append("role=\(role)")
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
 public struct SteeringNote: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID
     public var path: String
     public var anchor: SteeringAnchor
     public var note: String
     public var cropPath: String?
+    public var element: DOMElementInfo?
 
-    public init(id: UUID = UUID(), path: String, anchor: SteeringAnchor, note: String, cropPath: String? = nil) {
+    public init(
+        id: UUID = UUID(),
+        path: String,
+        anchor: SteeringAnchor,
+        note: String,
+        cropPath: String? = nil,
+        element: DOMElementInfo? = nil
+    ) {
         self.id = id
         self.path = path
         self.anchor = anchor
         self.note = note
         self.cropPath = cropPath
+        self.element = element
     }
 }
 

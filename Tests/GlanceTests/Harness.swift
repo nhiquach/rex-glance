@@ -70,6 +70,8 @@ struct GlanceTestsMain {
         AppCLIRexTests.register(runner)
         WebPreviewTests.register(runner)
         SettingsTests.register(runner)
+        DiffViewTests.register(runner)
+        DOMGroundingTests.register(runner)
         let code = await runner.run(filter: filter)
         exit(code)
     }
