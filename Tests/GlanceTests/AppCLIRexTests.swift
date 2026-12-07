@@ -322,8 +322,10 @@ enum AppCLIRexTests {
         let next = GlanceTarget(server: "remote", blockID: "pane", sessionID: "session", path: "/src/next.swift", line: 23, column: 4, mode: .diff)
         var fetchedFirst = target
         fetchedFirst.maxBinaryBytes = GlanceConstants.defaultMaxBinaryBytes
+        fetchedFirst.diffContextLines = HUDAppearanceSettings.defaultDiffContextLines
         var fetchedNext = next
         fetchedNext.maxBinaryBytes = GlanceConstants.defaultMaxBinaryBytes
+        fetchedNext.diffContextLines = HUDAppearanceSettings.defaultDiffContextLines
         try expectEqual(requests, [fetchedFirst, fetchedNext])
         try expectEqual(environment.hud.documents.last?.candidates, [TestSource.first, TestSource.second])
         try expectEqual(coordinator.recentTargets.compactMap(\.path), ["/src/next.swift", "/src/first.swift"])
@@ -427,7 +429,9 @@ enum AppCLIRexTests {
         environment.hud.select?(candidates[1])
         try await waitUntil { environment.hud.documents.count == 2 }
         let received = await environment.source.requests.last
-        try expectEqual(received, second)
+        var expectedSecond = second
+        expectedSecond.diffContextLines = HUDAppearanceSettings.defaultDiffContextLines
+        try expectEqual(received, expectedSecond)
         try expectEqual(environment.hud.reviewContext, context)
 
         let note = SteeringNote(path: "/src/next:12", anchor: .file, note: "Use the shared parser.")

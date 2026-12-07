@@ -30,7 +30,7 @@ public struct LocalAdapter: RemoteSource {
                !root.isEmpty {
                 let rootURL = URL(fileURLWithPath: root).standardizedFileURL
                 let relPath = relativePath(of: absolute.path, from: rootURL.path)
-                let diff = try await gitDiff(for: relPath, in: rootURL)
+                let diff = try await gitDiff(for: relPath, in: rootURL, contextLines: target.diffContextLines)
                 if let diff, !diff.isEmpty {
                     return selected.document(
                         resolvedPath: absolute.path, repoRoot: rootURL.path, diff: diff,
@@ -47,7 +47,9 @@ public struct LocalAdapter: RemoteSource {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let diff: String?
         if let root, !root.isEmpty, file.data != nil {
-            diff = try await gitDiff(for: "./" + absolute.lastPathComponent, in: directory)
+            diff = try await gitDiff(
+                for: "./" + absolute.lastPathComponent, in: directory, contextLines: target.diffContextLines
+            )
         } else {
             diff = nil
         }
@@ -104,7 +106,9 @@ public struct LocalAdapter: RemoteSource {
 
         let limit = selected.binaryLimit
         let isRegularFile = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-        let diff = try await branchDiff(for: rel, commit: commit, in: repo, isRegularFile: isRegularFile)
+        let diff = try await branchDiff(
+            for: rel, commit: commit, in: repo, isRegularFile: isRegularFile, contextLines: target.diffContextLines
+        )
         let file: (size: Int, data: Data?)
         if isRegularFile {
             file = try FileTarget.readFile(url, kindPath: url.path, maxBinaryBytes: limit)
@@ -125,8 +129,11 @@ public struct LocalAdapter: RemoteSource {
         return BranchDiff.candidates(changed.stdout + untracked.stdout, root: repo.path)
     }
 
-    private func branchDiff(for path: String, commit: String, in repo: URL, isRegularFile: Bool) async throws -> String {
-        let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3"]
+    private func branchDiff(
+        for path: String, commit: String, in repo: URL, isRegularFile: Bool, contextLines: Int?
+    ) async throws -> String {
+        let context = HUDAppearanceSettings.clampDiffContextLines(contextLines ?? 3)
+        let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=\(context)"]
         let diff = try await checkedGit(args + [commit, "--", path], in: repo).stdoutText
         guard diff.isEmpty, isRegularFile,
               try await !checkedGit(["ls-files", "--others", "--exclude-standard", "-z", "--", path], in: repo).stdout.isEmpty else {
@@ -143,8 +150,12 @@ public struct LocalAdapter: RemoteSource {
         return result.stdoutText
     }
 
-    private func gitDiff(for pathSpec: String, in directory: URL) async throws -> String? {
-        let baseArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U5"]
+    private func gitDiff(for pathSpec: String, in directory: URL, contextLines: Int?) async throws -> String? {
+        let context = HUDAppearanceSettings.clampDiffContextLines(
+            contextLines ?? HUDAppearanceSettings.defaultDiffContextLines
+        )
+        let contextOption = contextLines == nil ? "-U\(context)" : "--unified=\(context)"
+        let baseArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", contextOption]
         // Compare working tree against HEAD (covers both staged and unstaged edits + deletions).
         if let combined = try await git(baseArgs + ["HEAD", "--", pathSpec], directory: directory), !combined.isEmpty {
             return combined

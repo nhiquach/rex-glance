@@ -16,6 +16,7 @@ public enum GlanceSkill {
     Use Glance from Codex, Claude Code, or Antigravity when the user needs to inspect a change or make a review decision. Run the CLI on the Mac running Rex Glance. Use `--server HOST --session SESSION --block BLOCK` when targeting a specific Rex pane. Inside Rex, `REX_BLOCK` supplies the current pane by default.
 
     - Preview a location with `glance open Sources/Parser.swift:42 --mode diff`. Omit the path to inspect the focused pane.
+    - Preview a live dev server with `glance open http://localhost:3000` or capture visual feedback with `glance review --url http://localhost:3000/settings --wait --json`.
     - Compare the working tree against a base ref (covering branch commits and uncommitted edits) with `glance open --base main` or `glance review --base main --question "Ready to merge?" --wait --json`.
     - Ask for a decision with `glance review Sources/Parser.swift Tests/ParserTests.swift --question "Is this behavior correct?" --wait --json`. Read `decision`, `notes`, and `formattedNotes` from the returned review result. Treat `dismissed` and `timed_out` as unresolved. Use `--timeout SECONDS` to set how long to wait.
     - Focus attention with repeatable `--callout 'Sources/Parser.swift:42-48:warn:Check the fallback'` or `--callout '12:question:Is this label clear?'`. Use the path prefix to apply a callout to one file in a multi-file review.

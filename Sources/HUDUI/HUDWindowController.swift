@@ -3,10 +3,22 @@ import GlanceCore
 import Observation
 import SwiftUI
 
+private struct GlanceAppearanceKey: EnvironmentKey {
+    static let defaultValue = HUDAppearanceSettings()
+}
+
+extension EnvironmentValues {
+    var glanceAppearance: HUDAppearanceSettings {
+        get { self[GlanceAppearanceKey.self] }
+        set { self[GlanceAppearanceKey.self] = newValue }
+    }
+}
+
 @MainActor
 @Observable
 private final class PanelContent {
     var session: HUDSession?
+    var appearance = HUDAppearanceSettings()
 }
 
 private struct PanelRootView: View {
@@ -16,6 +28,7 @@ private struct PanelRootView: View {
         if let session = content.session {
             HUDContentView(session: session)
                 .id(ObjectIdentifier(session))
+                .environment(\.glanceAppearance, content.appearance)
         }
     }
 }
@@ -26,10 +39,25 @@ public final class HUDWindowController: HUDPresenting {
     private var panel: GlancePanel?
     private var anchor: CGRect?
     public var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
+    public var onBindNote: (@MainActor (UUID, String) -> Void)?
+    public var onOpenSettings: (@MainActor () -> Void)?
 
     public init() {}
 
     public var isVisible: Bool { panel?.isVisible == true }
+
+    public func applyAppearance(_ appearance: HUDAppearanceSettings) {
+        content.appearance = appearance
+        panel?.appearance = windowAppearance
+    }
+
+    private var windowAppearance: NSAppearance? {
+        switch content.appearance.theme {
+        case .system: nil
+        case .dark: NSAppearance(named: .darkAqua)
+        case .light: NSAppearance(named: .aqua)
+        }
+    }
 
     public func showLoading(message: String, anchorFrame: CGRect?) {
         let session = startSessionIfNeeded()
@@ -105,8 +133,14 @@ public final class HUDWindowController: HUDPresenting {
     private func startSessionIfNeeded() -> HUDSession {
         if let session = content.session { return session }
         let session = HUDSession()
-        session.onCaptureSnapshot = { [weak self] path, data in
-            self?.onCaptureSnapshot?(path, data)
+        session.onCaptureSnapshot = { [weak self] key, data in
+            self?.onCaptureSnapshot?(key, data)
+        }
+        session.onBindNote = { [weak self] id, key in
+            self?.onBindNote?(id, key)
+        }
+        session.onOpenSettings = { [weak self] in
+            self?.onOpenSettings?()
         }
         session.close = { [weak self, weak session] in
             guard let self, let session, self.content.session === session else { return }
@@ -118,6 +152,7 @@ public final class HUDWindowController: HUDPresenting {
 
     private func makePanel() -> GlancePanel {
         let panel = GlancePanel()
+        panel.appearance = windowAppearance
         let effect = NSVisualEffectView()
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow

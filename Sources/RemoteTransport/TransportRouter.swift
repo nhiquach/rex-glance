@@ -13,6 +13,7 @@ public enum TransportError: LocalizedError, EmptyPaneError {
     case notAGitRepository(directory: String, isRemote: Bool)
     case unknownBaseRef(String)
     case invalidPath(String)
+    case invalidWebURL(String)
     case invalidRemoteResponse
     case rexNotFound
     case clipboardUnavailable
@@ -37,6 +38,7 @@ public enum TransportError: LocalizedError, EmptyPaneError {
             return "Not inside a Git repository (probed '\(directory)'). \(hint)"
         case let .unknownBaseRef(base): return "Unknown git base ref '\(base)'"
         case let .invalidPath(path): return "Cannot read file: \(path)"
+        case let .invalidWebURL(reason): return reason
         case .invalidRemoteResponse: return "SSH returned an incomplete or invalid file response"
         case .rexNotFound: return "Could not find the rex executable"
         case .clipboardUnavailable: return "Could not write steering notes to the clipboard"
@@ -46,6 +48,7 @@ public enum TransportError: LocalizedError, EmptyPaneError {
 }
 
 public struct TransportRouter: RemoteSource {
+    private let web = WebURLAdapter()
     private let local = LocalAdapter()
     private let ssh = SSHControlMasterAdapter()
     private let rex = RexTransportAdapter()
@@ -55,10 +58,14 @@ public struct TransportRouter: RemoteSource {
     public var kind: TransportKind { .local }
 
     public func canHandle(target: GlanceTarget) -> Bool {
-        local.canHandle(target: target) || ssh.canHandle(target: target) || rex.canHandle(target: target)
+        web.canHandle(target: target) || local.canHandle(target: target) ||
+            ssh.canHandle(target: target) || rex.canHandle(target: target)
     }
 
     public func fetch(target: GlanceTarget) async throws -> LoadedDocument {
+        if let before = target.compareBeforePath, GlanceURLParser.hasWebScheme(before) {
+            throw TransportError.invalidWebURL("--compare cannot be combined with a web URL.")
+        }
         var document = try await fetchPrimary(target: target)
         guard case .image = document.kind, let path = target.compareBeforePath, !path.isEmpty else {
             return document
@@ -83,6 +90,9 @@ public struct TransportRouter: RemoteSource {
     }
 
     private func fetchPrimary(target: GlanceTarget) async throws -> LoadedDocument {
+        if web.canHandle(target: target) {
+            return try await web.fetch(target: target)
+        }
         if let base = target.diffBaseRef {
             try BranchDiff.validate(base)
         }

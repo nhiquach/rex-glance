@@ -506,6 +506,8 @@ public protocol SteeringInjectorProtocol: Sendable {
 public protocol HUDPresenting: AnyObject {
     var isVisible: Bool { get }
     var onCaptureSnapshot: (@MainActor (String, Data) -> Void)? { get set }
+    var onBindNote: (@MainActor (UUID, String) -> Void)? { get set }
+    var onOpenSettings: (@MainActor () -> Void)? { get set }
     func applyAppearance(_ appearance: HUDAppearanceSettings)
     func showLoading(message: String, anchorFrame: CGRect?)
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
@@ -529,6 +531,16 @@ public protocol HUDPresenting: AnyObject {
 
 public extension HUDPresenting {
     var onCaptureSnapshot: (@MainActor (String, Data) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onBindNote: (@MainActor (UUID, String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onOpenSettings: (@MainActor () -> Void)? {
         get { nil }
         set {}
     }

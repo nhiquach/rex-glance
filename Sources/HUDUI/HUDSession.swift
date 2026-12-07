@@ -115,11 +115,90 @@ final class HUDSession {
     @ObservationIgnored var onDismiss: (@Sendable () -> Void)?
     @ObservationIgnored var onCompleteReview: (@Sendable (ReviewDecision, [SteeringNote]) -> Void)?
     @ObservationIgnored var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
+    @ObservationIgnored var onBindNote: (@MainActor (UUID, String) -> Void)?
+    @ObservationIgnored var onOpenSettings: (@MainActor () -> Void)?
     @ObservationIgnored var close: (() -> Void)?
+    @ObservationIgnored weak var webBrowser: WebBrowser?
+    private var webSnapshots: [String: WebSnapshot] = [:]
+    private var noteCandidateKeys: [UUID: String] = [:]
+
+    var activeCandidateKey: String? {
+        guard let path = document?.resolvedPath else { return nil }
+        if candidates.count > 1, candidates.indices.contains(candidateIndex) {
+            return "candidate:\(candidateIndex):\(path)"
+        }
+        return path
+    }
+
+    var activeViewID: String {
+        activeCandidateKey ?? document?.resolvedPath ?? "empty"
+    }
 
     func recordSnapshot(_ pngData: Data) {
-        guard let path = document?.resolvedPath else { return }
-        onCaptureSnapshot?(path, pngData)
+        guard let key = activeCandidateKey else { return }
+        onCaptureSnapshot?(key, pngData)
+    }
+
+    var webSnapshot: WebSnapshot? {
+        get { activeCandidateKey.flatMap { webSnapshots[$0] } }
+        set {
+            if let key = activeCandidateKey { webSnapshots[key] = newValue }
+        }
+    }
+
+    var hasWebAnnotations: Bool {
+        !webAnnotationIDs.isEmpty || isCurrentDraftImageAnchor
+    }
+
+    func clearWebAnnotations() {
+        for id in webAnnotationIDs {
+            queue.delete(id)
+            noteCandidateKeys.removeValue(forKey: id)
+        }
+        if isCurrentDraftImageAnchor {
+            if let id = queue.draft?.id { noteCandidateKeys.removeValue(forKey: id) }
+            queue.cancel()
+        }
+        imageMarkers = []
+        imageSelection = nil
+    }
+
+    private var webAnnotationIDs: [UUID] {
+        queue.notes.filter { isCurrentImageAnchor(noteID: $0.id, path: $0.path, anchor: $0.anchor) }.map(\.id)
+    }
+
+    private var isCurrentDraftImageAnchor: Bool {
+        guard let draft = queue.draft else { return false }
+        return isCurrentImageAnchor(noteID: draft.id, path: draft.path, anchor: draft.anchor)
+    }
+
+    private func isCurrentImageAnchor(noteID: UUID, path: String?, anchor: SteeringAnchor?) -> Bool {
+        guard isNoteInCurrentCandidate(noteID: noteID, path: path) else { return false }
+        switch anchor {
+        case .imagePin, .imageBox: return true
+        default: return false
+        }
+    }
+
+    private func isNoteInCurrentCandidate(noteID: UUID, path: String?) -> Bool {
+        guard let key = activeCandidateKey else { return false }
+        if let bound = noteCandidateKeys[noteID] { return bound == key }
+        return path != nil && path == document?.resolvedPath
+    }
+
+    func candidateLabel(_ candidate: ExtractedCandidate) -> String {
+        for path in [candidate.resolvedPath, candidate.rawPath] where GlanceURLParser.hasWebScheme(path) {
+            if let url = URL(string: path), let host = url.host(percentEncoded: false) {
+                let authority = url.port.map { "\(host):\($0)" } ?? host
+                return authority + url.path
+            }
+        }
+        return URL(fileURLWithPath: candidate.resolvedPath).lastPathComponent
+    }
+
+    func finishWebAnnotation() {
+        if isCurrentDraftImageAnchor { finishDraft() }
+        imageSelection = nil
     }
 
     func load(_ message: String) {
@@ -143,9 +222,18 @@ final class HUDSession {
         preparation?.cancel()
         phase = .document(document)
         if !document.candidates.isEmpty || candidates.isEmpty { candidates = document.candidates }
-        if let index = candidates.firstIndex(where: {
-            $0.resolvedPath == document.resolvedPath && $0.line == document.target.line && $0.column == document.target.column
-        }) ?? candidates.firstIndex(where: { $0.resolvedPath == document.resolvedPath }) {
+        let matchesCurrent = candidates.indices.contains(candidateIndex) &&
+            candidates[candidateIndex].resolvedPath == document.resolvedPath &&
+            candidates[candidateIndex].line == document.target.line &&
+            candidates[candidateIndex].column == document.target.column &&
+            (document.target.server == nil || candidates[candidateIndex].sourceHint == document.target.server)
+        if !matchesCurrent,
+           let index = candidates.firstIndex(where: {
+               $0.resolvedPath == document.resolvedPath && $0.line == document.target.line && $0.column == document.target.column &&
+               (document.target.server == nil || $0.sourceHint == document.target.server)
+           }) ?? candidates.firstIndex(where: {
+               $0.resolvedPath == document.resolvedPath && $0.line == document.target.line && $0.column == document.target.column
+           }) ?? candidates.firstIndex(where: { $0.resolvedPath == document.resolvedPath }) {
             candidateIndex = index
         }
         preview = nil
@@ -213,7 +301,7 @@ final class HUDSession {
         guard candidates.indices.contains(index), index != candidateIndex, let onSelect else { return }
         finishDraft()
         candidateIndex = index
-        load("Loading \(URL(fileURLWithPath: candidates[index].resolvedPath).lastPathComponent)…")
+        load("Loading \(candidateLabel(candidates[index]))…")
         onSelect(candidates[index])
     }
 
@@ -272,14 +360,29 @@ final class HUDSession {
     }
 
     func begin(_ anchor: SteeringAnchor, row: CodeNavigation.RowID? = nil) {
-        guard let path = document?.resolvedPath else { return }
-        if queue.draft != nil {
-            guard queue.draft?.anchor != anchor || queue.draft?.path != path else { return }
+        guard let document, let key = activeCandidateKey else { return }
+        let notePath: String
+        if case .webURL = document.kind,
+           case .imagePin = anchor, let captured = webSnapshot?.url.absoluteString {
+            notePath = captured
+        } else if case .webURL = document.kind,
+                  case .imageBox = anchor, let captured = webSnapshot?.url.absoluteString {
+            notePath = captured
+        } else {
+            notePath = document.resolvedPath
+        }
+        if let draft = queue.draft {
+            let sameCandidate = isNoteInCurrentCandidate(noteID: draft.id, path: draft.path)
+            guard !sameCandidate || draft.anchor != anchor || draft.path != notePath else { return }
             queue.commit()
         }
-        queue.begin(path: path, anchor: anchor)
+        queue.begin(path: notePath, anchor: anchor)
         composerRow = row
-        if let row, let id = queue.draft?.id { noteRows[id] = row }
+        if let id = queue.draft?.id {
+            noteCandidateKeys[id] = key
+            onBindNote?(id, key)
+            if let row { noteRows[id] = row }
+        }
     }
 
     func edit(_ note: SteeringNote, row: CodeNavigation.RowID? = nil) {
@@ -287,7 +390,12 @@ final class HUDSession {
         queue.edit(note.id)
         composerRow = row
         if case let .jsonPath(path) = note.anchor { jsonSelection = path }
-        if case .image = document?.kind { imageSelection = note.anchor }
+        switch document?.kind {
+        case .image: imageSelection = note.anchor
+        case .webURL where isCurrentImageAnchor(noteID: note.id, path: note.path, anchor: note.anchor):
+            imageSelection = note.anchor
+        default: break
+        }
     }
 
     func toggleFold(_ row: CodeNavigation.RowID) {
@@ -313,11 +421,12 @@ final class HUDSession {
     }
 
     func notes(matching anchor: SteeringAnchor) -> [SteeringNote] {
-        queue.notes.filter { $0.path == document?.resolvedPath && $0.anchor == anchor }
+        queue.notes.filter { isNoteInCurrentCandidate(noteID: $0.id, path: $0.path) && $0.anchor == anchor }
     }
 
     func isComposing(_ anchor: SteeringAnchor) -> Bool {
-        queue.draft?.path == document?.resolvedPath && queue.draft?.anchor == anchor
+        guard let draft = queue.draft else { return false }
+        return isNoteInCurrentCandidate(noteID: draft.id, path: draft.path) && draft.anchor == anchor
     }
 
     func abortOrDismiss() {
@@ -380,6 +489,10 @@ final class HUDSession {
             abortOrDismiss()
             return true
         }
+        if modifiers == [.command], event.charactersIgnoringModifiers == "," {
+            onOpenSettings?()
+            return true
+        }
         if let review, modifiers == [.command, .shift],
            event.charactersIgnoringModifiers?.lowercased() == "a" {
             guard review.actions.contains(.approve) else { return false }
@@ -389,6 +502,22 @@ final class HUDSession {
         if isReturn && modifiers.contains(.command) {
             submit()
             return true
+        }
+        let isWeb: Bool
+        if case .webURL = document?.kind {
+            isWeb = true
+            // WebKit receives regular keystrokes. Its script handles shortcuts with the DOM focus in hand.
+            if webBrowser?.hasFocus == true { return false }
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            let typing = event.window?.firstResponder is NSTextView
+            if !typing, queue.draft == nil, (modifiers.isEmpty || modifiers == [.shift]), key == "a" {
+                return webBrowser?.onShortcut?(.annotate) == true
+            }
+            if !typing, modifiers == [.command], key == "r" {
+                return webBrowser?.onShortcut?(.reload) == true
+            }
+        } else {
+            isWeb = false
         }
         if modifiers == [.command], let key = event.charactersIgnoringModifiers, candidates.count > 1 {
             if key == "]" {
@@ -417,6 +546,7 @@ final class HUDSession {
             selectCandidate(number - 1)
             return true
         }
+        if isWeb { return false }
         guard let document else { return false }
         if isReturn || event.charactersIgnoringModifiers == "c" {
             composeSelection()

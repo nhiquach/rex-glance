@@ -8,8 +8,22 @@ import RemoteTransport
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let coordinator: AppCoordinator
     private let socket: UnixSocketServer
+    private let hotkeyManager = GlobalHotkeyManager()
+    private var hotkeyError: String?
+    private var recordingShortcut = false
+    private lazy var settingsController = SettingsWindowController(coordinator: coordinator) { [weak self] recording in
+        guard let self else { return }
+        recordingShortcut = recording
+        if recording {
+            hotkeyManager.unregister()
+        } else {
+            registerInboxHotkey(coordinator.inboxHotkey)
+        }
+    }
     private let inboxWatcher = RexInboxWatcher()
     private var statusUpdates: Task<Void, Never>?
+    private var socketScanTask: Task<Void, Never>?
+    private var cachedSocketNames: [String] = []
     private var statusItem: NSStatusItem?
     private var socketError: String?
 
@@ -42,6 +56,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = item
         coordinator.onInboxChange = { [weak self] count in self?.updateInboxBadge(count) }
         updateInboxBadge(coordinator.inbox.count)
+        coordinator.onHotkeyChange = { [weak self] spec in self?.registerInboxHotkey(spec) }
+        coordinator.onOpenSettings = { [weak self] in self?.settingsController.show() }
+        registerInboxHotkey(coordinator.inboxHotkey)
+        refreshCachedSockets()
         let (updates, continuation) = AsyncStream<[InboxItem]>.makeStream()
         statusUpdates = Task { [weak coordinator] in
             for await items in updates { coordinator?.updateProgramStatusItems(items) }
@@ -59,9 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSAppleEventManager.shared().removeEventHandler(
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
         )
+        hotkeyManager.unregister()
         socket.stop()
         inboxWatcher.stop()
         statusUpdates?.cancel()
+        socketScanTask?.cancel()
         coordinator.shutdown()
     }
 
@@ -78,7 +98,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let inbox = disabled("Review Inbox (\(coordinator.inbox.count))")
         let waiting = NSMenu()
-        waiting.addItem(action("Open Next Waiting Agent", #selector(openNextInboxItem(_:))))
+        let shortcut = coordinator.inboxHotkey
+        let shortcutHint = shortcut.enabled && hotkeyError == nil && !recordingShortcut ? " (\(shortcut.displayString))" : ""
+        waiting.addItem(action("Open Next Waiting Agent" + shortcutHint, #selector(openNextInboxItem(_:))))
         for item in coordinator.inbox.items {
             let entry = action("\(item.label) [\(item.status)]", #selector(openInboxItem(_:)))
             entry.representedObject = item.id
@@ -89,7 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inbox.isEnabled = true
         menu.addItem(inbox)
 
-        let sockets = activeControlSockets()
+        refreshCachedSockets()
+        let sockets = cachedSocketNames
         let cache = disabled("Active Transport Cache — \(sockets.count) SSH")
         if !sockets.isEmpty {
             let submenu = NSMenu()
@@ -112,50 +135,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(recents)
         menu.addItem(.separator())
-        menu.addItem(preferencesItem())
+        menu.addItem(action("Settings…", #selector(showSettings(_:)), key: ","))
         let quit = action("Quit Rex Glance", #selector(NSApplication.terminate(_:)), key: "q")
         quit.target = NSApp
         menu.addItem(quit)
     }
 
-    private func preferencesItem() -> NSMenuItem {
-        let autoEnter = action("Auto-press Enter on inject", #selector(toggleAutoEnter(_:)))
-        autoEnter.state = coordinator.autoEnter ? .on : .off
-
-        let limit = disabled("Max binary asset MB")
-        limit.isEnabled = true
-        let sizes = NSMenu()
-        let current = coordinator.maxBinaryAssetMB
-        let defaultSize = GlanceConstants.defaultMaxBinaryBytes / (1024 * 1024)
-        for size in Set([1, 5, 10, defaultSize, 30, 50, 100, current]).sorted() {
-            let item = action("\(size) MB", #selector(setBinaryLimit(_:)))
-            item.tag = size
-            item.state = size == current ? .on : .off
-            sizes.addItem(item)
+    private func registerInboxHotkey(_ spec: HotkeySpec) {
+        guard !recordingShortcut else { return }
+        hotkeyError = hotkeyManager.register(spec) { [weak coordinator] in
+            coordinator?.openNextInboxItem()
         }
-        limit.submenu = sizes
-
-        let submenu = NSMenu()
-        submenu.addItem(autoEnter)
-        submenu.addItem(limit)
-        submenu.addItem(action("Copy Lua snippet", #selector(copyLua(_:))))
-        let preferences = disabled("Preferences")
-        preferences.isEnabled = true
-        preferences.submenu = submenu
-        return preferences
+        settingsController.updateHotkeyStatus(error: hotkeyError)
     }
 
-    private func activeControlSockets() -> [String] {
-        let directory = GlanceConstants.cacheDirectory
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil
-        )) ?? []
-        return entries.compactMap { url in
-            guard url.lastPathComponent.hasPrefix("ssh-"),
-                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  attributes[.type] as? FileAttributeType == .typeSocket else { return nil }
-            return url.lastPathComponent
-        }.sorted()
+    private func refreshCachedSockets() {
+        socketScanTask?.cancel()
+        socketScanTask = Task { [weak self] in
+            let names = await SSHControlMasterAdapter.loadControlSocketNames()
+            guard !Task.isCancelled, let self else { return }
+            self.cachedSocketNames = names
+        }
     }
 
     private func action(_ title: String, _ selector: Selector, key: String = "") -> NSMenuItem {
@@ -197,24 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         coordinator.openInboxItem(id: id)
     }
 
-    @objc private func toggleAutoEnter(_ item: NSMenuItem) {
-        coordinator.autoEnter.toggle()
-    }
-
-    @objc private func setBinaryLimit(_ item: NSMenuItem) {
-        coordinator.maxBinaryAssetMB = item.tag
-    }
-
-    @objc private func copyLua(_ item: NSMenuItem) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString("""
-        local glance = require("glance")
-        glance.setup({
-          key = "cmd+g",
-          diff_key = "shift+cmd+g",
-          inbox_key = "ctrl+cmd+g",
-        })
-        """, forType: .string)
+    @objc private func showSettings(_ item: NSMenuItem) {
+        settingsController.show()
     }
 }

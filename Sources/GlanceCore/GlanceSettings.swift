@@ -44,10 +44,10 @@ public struct HotkeySpec: Codable, Sendable, Equatable, Hashable {
 
     public var displayString: String {
         var parts = ""
+        if (modifiers & Self.commandModifier) != 0 { parts += "⌘" }
         if (modifiers & Self.controlModifier) != 0 { parts += "⌃" }
         if (modifiers & Self.optionModifier) != 0 { parts += "⌥" }
         if (modifiers & Self.shiftModifier) != 0 { parts += "⇧" }
-        if (modifiers & Self.commandModifier) != 0 { parts += "⌘" }
         parts += Self.keyLabel(for: keyCode)
         return parts
     }
@@ -59,7 +59,9 @@ public struct HotkeySpec: Codable, Sendable, Equatable, Hashable {
             18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5", 24: "=", 25: "9",
             26: "7", 27: "-", 28: "8", 29: "0", 30: "]", 31: "O", 32: "U", 33: "[",
             34: "I", 35: "P", 37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\",
-            43: ",", 44: "/", 45: "N", 46: "M", 47: ".", 49: "Space", 50: "`",
+            36: "↩", 43: ",", 44: "/", 45: "N", 46: "M", 47: ".", 48: "⇥", 49: "Space", 50: "`", 51: "⌫",
+            53: "⎋", 115: "↖", 116: "⇞", 117: "⌦", 119: "↘", 121: "⇟",
+            123: "←", 124: "→", 125: "↓", 126: "↑",
             122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
             98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
         ]

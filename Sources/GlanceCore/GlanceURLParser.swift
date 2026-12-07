@@ -12,7 +12,8 @@ public enum GlanceURLParser {
         }
         let literalPath = ["1", "true"].contains(query("literal")?.lowercased() ?? "")
         let path = query("path")
-        let location = literalPath ? nil : path.map(splitLocation)
+        let mode = query("mode").flatMap(TargetMode.init(rawValue:)) ?? .auto
+        let location = literalPath || mode == .web ? nil : path.map(splitLocation)
         let baseRef: String?
         if let baseItem = components.queryItems?.first(where: { $0.name == "base" }) {
             guard let value = baseItem.value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -22,6 +23,15 @@ public enum GlanceURLParser {
         } else {
             baseRef = nil
         }
+        let before = query("before")
+        let isWebTarget = mode == .web || path.map(hasWebScheme) == true
+        if isWebTarget {
+            guard let raw = path, validatedWebURL(raw) != nil, baseRef == nil, before == nil else {
+                return nil
+            }
+        } else if let before, hasWebScheme(before) {
+            return nil
+        }
         return GlanceTarget(
             server: query("server"),
             blockID: query("block"),
@@ -30,10 +40,10 @@ public enum GlanceURLParser {
             line: query("line").flatMap(positiveInteger) ?? location?.line,
             column: query("col").flatMap(positiveInteger) ?? location?.column,
             pwd: query("pwd"),
-            mode: query("mode").flatMap(TargetMode.init(rawValue:)) ?? .auto,
+            mode: mode,
             fallbackClipboard: ["1", "true", "yes"].contains(query("clipboard")?.lowercased() ?? ""),
             literalPath: literalPath,
-            compareBeforePath: query("before"),
+            compareBeforePath: before,
             diffBaseRef: baseRef
         )
     }
@@ -63,8 +73,24 @@ public enum GlanceURLParser {
         return number
     }
 
+    public static func hasWebScheme(_ value: String) -> Bool {
+        let prefix = value.prefix(8).lowercased()
+        return prefix.hasPrefix("http://") || prefix.hasPrefix("https://")
+    }
+
+    public static func validatedWebURL(_ value: String) -> URL? {
+        guard hasWebScheme(value),
+              value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              let url = URL(string: value, encodingInvalidCharacters: false),
+              let host = url.host(percentEncoded: false), !host.isEmpty,
+              host.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+            return nil
+        }
+        return url
+    }
+
     static func splitLocation(_ value: String) -> (path: String, line: Int?, column: Int?) {
-        guard let last = value.lastIndex(of: ":"), last != value.startIndex,
+        guard !hasWebScheme(value), let last = value.lastIndex(of: ":"), last != value.startIndex,
               let number = positiveInteger(String(value[value.index(after: last)...])) else {
             return (value, nil, nil)
         }

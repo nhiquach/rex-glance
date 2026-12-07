@@ -1,6 +1,7 @@
 import CoreFoundation
 import Foundation
 import GlanceCore
+import RemoteTransport
 
 public struct GlanceMCPServer: Sendable {
     public typealias Transport = @Sendable (IPCRequest) throws -> IPCResponse
@@ -102,7 +103,7 @@ public struct GlanceMCPServer: Sendable {
         func containsNul(_ value: String?) -> Bool { value?.utf8.contains(0) == true }
         if containsNul(input.base) || containsNul(input.pwd) || containsNul(input.path) ||
            containsNul(input.compareBefore) || containsNul(input.server) ||
-           containsNul(input.block) || containsNul(input.session) ||
+           containsNul(input.block) || containsNul(input.session) || containsNul(input.url) ||
            (input.paths?.contains(where: { $0.utf8.contains(0) }) == true) {
             throw RPCError.invalid("String arguments must not contain NUL bytes.")
         }
@@ -110,11 +111,29 @@ public struct GlanceMCPServer: Sendable {
             throw RPCError.invalid("base must be nonempty.")
         }
         if input.pwd == "" { throw RPCError.invalid("pwd must be nonempty.") }
+        if let url = input.url {
+            guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw RPCError.invalid("url must be nonempty.")
+            }
+            guard input.compareBefore == nil, input.base == nil else {
+                throw RPCError.invalid("url cannot be combined with compare_before or base.")
+            }
+        }
+        if let before = input.compareBefore,
+           input.mode == .web || ([before] + (input.paths ?? []) + [input.path].compactMap { $0 })
+               .contains(where: GlanceURLParser.hasWebScheme) {
+            throw RPCError.invalid("compare_before cannot be combined with a web URL.")
+        }
+        func validateWebTarget(_ target: GlanceTarget) throws {
+            do { _ = try WebURLAdapter.validatedURL(for: target) }
+            catch { throw RPCError.invalid(error.localizedDescription) }
+        }
         let request: IPCRequest
         switch tool {
         case .inbox:
             request = IPCRequest(command: .inbox)
         case .preview:
+            if input.url != nil, input.path != nil { throw RPCError.invalid("Provide either path or url.") }
             if let line = input.line, line <= 0 { throw RPCError.invalid("line must be positive.") }
             if input.path == "" || input.compareBefore == "" || (input.compareBefore != nil && input.path == nil) {
                 throw RPCError.invalid("A comparison requires nonempty path and compare_before values.")
@@ -122,7 +141,12 @@ public struct GlanceMCPServer: Sendable {
             var target = input.targetWithEnvironmentDefaults
             target.line = input.line
             target.mode = input.mode ?? .auto
-            target = CLIArguments.makeTarget(target, path: input.path, before: input.compareBefore)
+            if let url = input.url {
+                target = CLIArguments.makeWebTarget(target, url: url)
+            } else {
+                target = CLIArguments.makeTarget(target, path: input.path, before: input.compareBefore)
+            }
+            try validateWebTarget(target)
             request = IPCRequest(command: .open, target: target)
         case .review:
             if let suppliedPaths = input.paths {
@@ -132,8 +156,8 @@ public struct GlanceMCPServer: Sendable {
                 if suppliedPaths.contains(where: \.isEmpty) {
                     throw RPCError.invalid("paths entries must be nonempty.")
                 }
-            } else if input.base == nil {
-                throw RPCError.invalid("Provide at least one nonempty path or a base ref.")
+            } else if input.base == nil, input.url == nil {
+                throw RPCError.invalid("Provide at least one nonempty path, a base ref, or a url.")
             }
             let paths = input.paths ?? []
             if let before = input.compareBefore, before.isEmpty || paths.count != 1 {
@@ -151,10 +175,12 @@ public struct GlanceMCPServer: Sendable {
             let actions = input.actions ?? [.approve, .requestChanges]
             guard !actions.isEmpty else { throw RPCError.invalid("actions must contain at least one review action.") }
             let target = input.targetWithEnvironmentDefaults
-            let reviewPaths = paths.isEmpty ? [nil] : paths.map(Optional.some)
-            let targets = reviewPaths.map {
+            let reviewPaths = paths.isEmpty && input.url == nil ? [nil] : paths.map(Optional.some)
+            var targets = reviewPaths.map {
                 CLIArguments.makeTarget(target, path: $0, before: input.compareBefore, callouts: callouts)
             }
+            if let url = input.url { targets.append(CLIArguments.makeWebTarget(target, url: url, callouts: callouts)) }
+            try targets.forEach(validateWebTarget)
             let review = ReviewRequest(
                 targets: targets, question: input.question, actions: actions, wait: input.wait ?? true,
                 timeoutSeconds: input.timeoutSeconds
@@ -210,6 +236,7 @@ public struct GlanceMCPServer: Sendable {
     private struct ToolInput: Decodable {
         var paths: [String]?
         var path: String?
+        var url: String?
         var line: Int?
         var mode: TargetMode?
         var question: String?
@@ -250,6 +277,10 @@ public struct GlanceMCPServer: Sendable {
                     "description": "Working directory used to resolve relative paths or locate the Git repository (local path, or remote path when server is set)",
                 ],
                 "compare_before": nonEmptyString,
+                "url": [
+                    "type": "string", "minLength": 1,
+                    "description": "HTTP or HTTPS URL to preview in the HUD, including ports forwarded to the Mac.",
+                ],
                 "base": [
                     "type": "string", "minLength": 1,
                     "description": "Git base ref to compare the working tree against (e.g. main, origin/main, HEAD~3)",
@@ -268,7 +299,7 @@ public struct GlanceMCPServer: Sendable {
             case .preview:
                 properties["path"] = nonEmptyString
                 properties["line"] = ["type": "integer", "minimum": 1]
-                properties["mode"] = ["type": "string", "enum": ["auto", "diff", "file", "asset"]]
+                properties["mode"] = ["type": "string", "enum": ["auto", "diff", "file", "asset", "web"]]
             case .inbox:
                 return [:]
             }
@@ -278,12 +309,14 @@ public struct GlanceMCPServer: Sendable {
         var definition: [String: Any] {
             let description: String
             switch self {
-            case .review: description = "Request human review of files in Rex Glance."
-            case .preview: description = "Open a file or focused pane in the Rex Glance HUD."
+            case .review: description = "Request human review of files or a live web page in Rex Glance."
+            case .preview: description = "Open a file, a live web page, or a focused pane in the Rex Glance HUD."
             case .inbox: description = "List waiting review and agent status items."
             }
             var schema: [String: Any] = ["type": "object", "properties": properties, "additionalProperties": false]
-            if self == .review { schema["anyOf"] = [["required": ["paths"]], ["required": ["base"]]] }
+            if self == .review {
+                schema["anyOf"] = [["required": ["paths"]], ["required": ["base"]], ["required": ["url"]]]
+            }
             return ["name": rawValue, "description": description, "inputSchema": schema]
         }
     }

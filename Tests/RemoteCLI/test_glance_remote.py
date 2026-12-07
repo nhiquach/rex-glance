@@ -390,6 +390,74 @@ class RemoteCLITests(unittest.TestCase):
                 self.assertIn("usage:", process.stderr)
 
 
+    def test_open_web_urls_preserve_ports_and_remote_context(self):
+        for path, flags, mode, literal in (
+            ("http://localhost:3000", [], "auto", False),
+            ("HTTPS://localhost:5173", ["--mode", "web"], "web", False),
+            ("http://localhost:3000/app?tab=1:42", ["--url"], "web", True),
+        ):
+            with self.subTest(path=path, flags=flags):
+                process, request = self.exchange(
+                    ["open", "--server", "devbox", *flags, path], {"ok": True}
+                )
+                self.assert_success(process)
+                target = request["target"]
+                self.assertEqual(target["path"], path)
+                self.assertEqual(target["server"], "devbox")
+                self.assertEqual(target["mode"], mode)
+                self.assertEqual(target["literalPath"], literal)
+                self.assertNotIn("line", target)
+                self.assertNotIn("column", target)
+
+    def test_review_url_alongside_positional_targets(self):
+        positional = "https://127.0.0.1:5173"
+        url = "http://localhost:3000/settings?tab=1"
+        result = {"decision": "approved", "notes": []}
+        process, request = self.exchange(
+            ["review", "--server", "devbox", positional, "app.py:42", "--url", url, "--wait", "--json"],
+            {"ok": True, "reviewResult": result},
+        )
+        self.assert_success(process)
+        self.assertEqual(json.loads(process.stdout), result)
+        self.assertTrue(request["review"]["wait"])
+        first, file, explicit = request["review"]["targets"]
+        self.assertEqual(first["path"], positional)
+        self.assertNotIn("line", first)
+        self.assertEqual((file["path"], file["line"]), ("app.py", 42))
+        self.assertEqual((explicit["path"], explicit["mode"], explicit["server"]), (url, "web", "devbox"))
+        self.assertTrue(explicit["literalPath"])
+
+    def test_invalid_web_url_arguments(self):
+        url = "http://localhost:3000"
+        for args, error in (
+            (["--url", ""], "HTTP or HTTPS URL"),
+            (["--url", " \t"], "HTTP or HTTPS URL"),
+            (["--url", "file:///tmp/qa.html"], "HTTP or HTTPS URL"),
+            (["--url", "javascript:alert(1)"], "HTTP or HTTPS URL"),
+            (["--url", "data:text/html,hi"], "HTTP or HTTPS URL"),
+            (["--url", "ftp://example.test"], "HTTP or HTTPS URL"),
+            (["--url", "about:blank"], "HTTP or HTTPS URL"),
+            (["--url", "http:///missing-host"], "HTTP or HTTPS URL"),
+            (["--url", "http://localhost:3000\nevil"], "HTTP or HTTPS URL"),
+            (["--mode", "web"], "HTTP or HTTPS URL"),
+            (["--mode", "web", "file:///tmp/qa.html"], "HTTP or HTTPS URL"),
+            (["--mode", "web", "javascript:alert(1)"], "HTTP or HTTPS URL"),
+            (["--mode", "web", "http:///missing-host"], "HTTP or HTTPS URL"),
+            (["http:///missing-host"], "HTTP or HTTPS URL"),
+            (["http://localhost:3000\nevil"], "HTTP or HTTPS URL"),
+            (["--url", url, "--url", url], "only be used once"),
+            (["--compare", "before.png", "--url", url], "--compare cannot"),
+            (["--compare", url, "after.png"], "--compare cannot"),
+            (["--compare", "before.png", url], "--compare cannot"),
+            (["--base", "main", url], "--base cannot"),
+        ):
+            with self.subTest(args=args):
+                # Point to a nonexistent socket; usage rejection must happen before any IPC connect.
+                process = self.run_cli("open", "--local", "--socket", "/tmp/never-connect.sock", *args)
+                self.assertEqual(process.returncode, 2, process.stderr)
+                self.assertIn(error, process.stderr)
+
+
 class TunnelTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="glance-tunnel-")

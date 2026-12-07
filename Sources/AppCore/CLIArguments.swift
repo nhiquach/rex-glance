@@ -1,5 +1,6 @@
 import Foundation
 import GlanceCore
+import RemoteTransport
 
 public enum CLIArguments: Equatable {
     case help
@@ -29,7 +30,8 @@ public enum CLIArguments: Equatable {
 
     Target options:
       --server HOST  --block BLOCK  --session SESSION  --pwd DIR
-      --line N       --col N        --mode auto|diff|file|asset
+      --line N       --col N        --mode auto|diff|file|asset|web
+      --url URL      Preview a live HTTP or HTTPS page
       --base REF     Diff the working tree against REF. Omit PATH to review all changed files.
       --clipboard    Copy steering notes to the clipboard
       --literal-path Preserve any :LINE or :LINE:COL in the filename
@@ -75,6 +77,7 @@ public enum CLIArguments: Equatable {
         let acceptsTarget = command == "open" || command == "url" || isReview
         var target = GlanceTarget()
         var paths: [String] = []
+        var webURL: String?
         var callouts: [AgentCallout] = []
         var comparison: (before: String, after: String)?
         var review = ReviewRequest(targets: [], wait: false)
@@ -110,6 +113,14 @@ public enum CLIArguments: Equatable {
                 case "--compare" where command == "open" || isReview:
                     guard comparison == nil else { throw UsageError(message: "--compare may only be used once.") }
                     comparison = (try optionValue(option, from: &options), try optionValue(option, from: &options))
+                    continue
+                case "--url" where acceptsTarget:
+                    guard webURL == nil else { throw UsageError(message: "--url may only be used once.") }
+                    let value = try optionValue(option, from: &options)
+                    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw UsageError(message: "Missing value for --url.")
+                    }
+                    webURL = value
                     continue
                 case "--question", "--actions", "--timeout":
                     guard isReview else { throw UsageError(message: "Unexpected argument '\(option)'.") }
@@ -148,7 +159,7 @@ public enum CLIArguments: Equatable {
                     case "--col": target.column = try position(value, for: option)
                     default:
                         guard let mode = TargetMode(rawValue: value) else {
-                            throw UsageError(message: "Invalid mode '\(value)'. Use auto, diff, file, or asset.")
+                            throw UsageError(message: "Invalid mode '\(value)'. Use auto, diff, file, asset, or web.")
                         }
                         target.mode = mode
                     }
@@ -165,16 +176,30 @@ public enum CLIArguments: Equatable {
 
         if acceptsTarget {
             target = withEnvironmentDefaults(target, environment: environment)
-            let targets: [GlanceTarget]
+            var targets: [GlanceTarget]
             if let comparison {
+                guard webURL == nil, target.mode != .web,
+                      ![comparison.before, comparison.after].contains(where: GlanceURLParser.hasWebScheme),
+                      !paths.contains(where: GlanceURLParser.hasWebScheme) else {
+                    throw UsageError(message: "--compare cannot be combined with a web URL.")
+                }
                 guard paths.isEmpty else {
                     throw UsageError(message: "--compare supplies both paths and cannot be combined with positional paths.")
                 }
                 targets = [makeTarget(target, path: comparison.after, before: comparison.before, callouts: callouts)]
             } else {
-                targets = (paths.isEmpty ? [nil] : paths.map(Optional.some)).map {
-                    makeTarget(target, path: $0, callouts: callouts)
+                targets = paths.map { makeTarget(target, path: $0, callouts: callouts) }
+                if let webURL {
+                    guard isReview || paths.isEmpty else {
+                        throw UsageError(message: "\(command) accepts one target path or --url.")
+                    }
+                    targets.append(makeWebTarget(target, url: webURL, callouts: callouts))
                 }
+                if targets.isEmpty { targets = [makeTarget(target, path: nil, callouts: callouts)] }
+            }
+            for target in targets {
+                do { _ = try WebURLAdapter.validatedURL(for: target) }
+                catch { throw UsageError(message: error.localizedDescription) }
             }
             if isReview {
                 review.targets = targets
@@ -219,6 +244,13 @@ public enum CLIArguments: Equatable {
             return PathExtractor.resolve(scope, pwd: target.pwd) == PathExtractor.resolve(path, pwd: target.pwd)
         }
         return target
+    }
+
+    static func makeWebTarget(_ base: GlanceTarget, url: String, callouts: [AgentCallout] = []) -> GlanceTarget {
+        var target = base
+        target.mode = .web
+        target.literalPath = true
+        return makeTarget(target, path: url, callouts: callouts)
     }
 
     static func parseCallout(_ specification: String) throws -> AgentCallout {

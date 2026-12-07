@@ -35,7 +35,13 @@ def positive_int(value):
     raise argparse.ArgumentTypeError("requires a positive integer")
 
 
+def has_web_scheme(path):
+    return path.lower().startswith(("http://", "https://"))
+
+
 def split_location(path):
+    if has_web_scheme(path):
+        return path, None, None
     prefix, _, last = path.rpartition(":")
     if prefix:
         try:
@@ -113,6 +119,31 @@ def non_empty_base(value):
     return value
 
 
+def validate_web_url(value):
+    if not value or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+        return None
+    if not has_web_scheme(value):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    return value
+
+
+def non_empty_url(value):
+    if validate_web_url(value) is None:
+        raise argparse.ArgumentTypeError("requires an HTTP or HTTPS URL with a host")
+    return value
+
+
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         prog="glance-remote", description="Use Rex Glance through a forwarded Unix socket."
@@ -144,7 +175,9 @@ def parse_arguments(argv):
             command.add_argument("--pwd", metavar="DIR", help="override the current directory")
             command.add_argument("--line", type=positive_int, metavar="N")
             command.add_argument("--col", type=positive_int, metavar="N")
-            command.add_argument("--mode", choices=("auto", "diff", "file", "asset"), default="auto")
+            command.add_argument("--mode", choices=("auto", "diff", "file", "asset", "web"), default="auto")
+            command.add_argument("--url", action="append", type=non_empty_url, metavar="URL",
+                                 help="preview a live HTTP or HTTPS page")
             command.add_argument("--clipboard", action="store_true")
             command.add_argument("--literal-path", action="store_true")
             command.add_argument("--base", type=non_empty_base, metavar="REF", help="attach a diff base reference")
@@ -209,19 +242,31 @@ def build_targets(command, parser, options):
                      "(use --local to test the local HUD)")
     if any(not path for path in options.paths):
         parser.error("target paths must be non-empty")
+    urls = options.url or []
+    if len(urls) > 1:
+        parser.error("--url may only be used once")
     if options.compare:
+        if urls or options.mode == "web" or any(map(has_web_scheme, options.paths + options.compare)):
+            parser.error("--compare cannot be combined with a web URL")
         if len(options.compare) != 1 or not options.compare[0] or len(options.paths) != 1:
             parser.error("--compare requires a before path and exactly one target path")
-    elif command == "open" and len(options.paths) > 1:
-        parser.error("open accepts at most one target path")
+    elif command == "open" and len(options.paths) + len(urls) > 1:
+        parser.error("open accepts one target path or --url")
+    if options.base is not None and (urls or options.mode == "web" or any(map(has_web_scheme, options.paths))):
+        parser.error("--base cannot be combined with a web URL")
 
     pwd = options.pwd or os.getcwd()
     mode = "asset" if options.compare else options.mode
     literal = options.literal_path or bool(options.compare)
     targets = []
-    for path in options.paths or [None]:
+    entries = [(path, mode, literal) for path in options.paths]
+    entries.extend((url, "web", True) for url in urls)
+    for path, mode, literal in entries or [(None, mode, literal)]:
+        if mode == "web" or (path is not None and has_web_scheme(path)):
+            if path is None or validate_web_url(path) is None:
+                parser.error("web preview requires an HTTP or HTTPS URL with a host")
         line = column = None
-        if path is not None and not literal:
+        if path is not None and not literal and mode != "web":
             path, line, column = split_location(path)
         target = dict(
             server=server, blockID=options.block or env.get("REX_BLOCK") or None,

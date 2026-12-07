@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GlanceCore
 
@@ -7,6 +8,62 @@ public struct SSHControlMasterAdapter: RemoteSource {
 
     public init() {
         self.init(executable: "/usr/bin/ssh")
+    }
+
+    public static func isManagedControlSocketName(_ name: String) -> Bool {
+        guard name.hasPrefix("ssh-") else { return false }
+        let digest = name.dropFirst(4)
+        return digest.count == 40 && digest.allSatisfy {
+            ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+        }
+    }
+
+    public static func controlSocketNames(in directory: URL = GlanceConstants.cacheDirectory) -> [String] {
+        controlSockets(in: directory).map(\.lastPathComponent).sorted()
+    }
+
+    public static func loadControlSocketNames(in directory: URL = GlanceConstants.cacheDirectory) async -> [String] {
+        await Task.detached(priority: .utility) {
+            controlSocketNames(in: directory)
+        }.value
+    }
+
+    public static func resetControlSockets(in directory: URL = GlanceConstants.cacheDirectory) async throws {
+        let sockets = await Task.detached(priority: .utility) {
+            controlSockets(in: directory)
+        }.value
+        for socket in sockets {
+            guard let original = socketInfo(at: socket) else { continue }
+            // The master is selected by its socket path. The placeholder host has no network role.
+            let result = try? await ProcessRunner.run(
+                "/usr/bin/ssh",
+                arguments: ["-F", "/dev/null", "-S", socket.path, "-O", "exit", "--", "localhost"],
+                timeout: 2
+            )
+            try Task.checkCancellation()
+            guard let result else { continue }
+            if result.exitCode == 0 { continue }
+
+            // Only unlink when OpenSSH itself reports ECONNREFUSED (genuinely stale socket).
+            // Never unlink live listening sockets or unclassified errors.
+            guard result.stderrText.localizedCaseInsensitiveContains("connection refused") else { continue }
+            guard let current = socketInfo(at: socket),
+                  original.st_dev == current.st_dev, original.st_ino == current.st_ino else { continue }
+            guard unlink(socket.path) == 0 || errno == ENOENT else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
+
+    private static func controlSockets(in directory: URL) -> [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return entries.filter { isManagedControlSocketName($0.lastPathComponent) && socketInfo(at: $0) != nil }
+    }
+
+    private static func socketInfo(at url: URL) -> stat? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFSOCK else { return nil }
+        return info
     }
 
     package init(executable: String) {
@@ -180,7 +237,8 @@ public struct SSHControlMasterAdapter: RemoteSource {
         let marker = "GLANCE-\(UUID().uuidString)-FRAME"
         let script = try Self.script(
             path: selected.path, marker: marker, maxBytes: limit,
-            baseRef: selected.target.diffBaseRef, pwd: selected.target.pwd
+            baseRef: selected.target.diffBaseRef, pwd: selected.target.pwd,
+            diffContextLines: selected.target.diffContextLines
         )
         let result = try await runSSH(script: script, destination: destination)
         var selected = selected
@@ -285,8 +343,12 @@ public struct SSHControlMasterAdapter: RemoteSource {
     }
 
     package static func script(
-        path: String, marker: String, maxBytes: Int, baseRef: String? = nil, pwd: String? = nil
+        path: String, marker: String, maxBytes: Int, baseRef: String? = nil, pwd: String? = nil,
+        diffContextLines: Int? = nil
     ) throws -> String {
+        let unified = diffContextLines.map { "--unified=\(HUDAppearanceSettings.clampDiffContextLines($0))" }
+        let regularContext = unified ?? "-U\(HUDAppearanceSettings.defaultDiffContextLines)"
+        let branchContext = unified ?? "--unified=3"
         let probeBinary = """
         bad_bytes=$(head -c \(FileTarget.binaryProbeBytes) "$file" | LC_ALL=C tr -cd '\\000\\376\\377' | wc -c)
         if [ "$bad_bytes" -gt 0 ]; then oversized=1; fi
@@ -376,10 +438,10 @@ public struct SSHControlMasterAdapter: RemoteSource {
             """
             branchDiff = """
             rel=${canonical#"$root"/}
-            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color --unified=3 "$base" -- "$rel") || exit 1
+            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color \(branchContext) "$base" -- "$rel") || exit 1
             if [ -z "$diff_out" ] && [ -f "$file" ] &&
                 [ -n "$(git -C "$root" --literal-pathspecs ls-files --others --exclude-standard -- "$rel")" ]; then
-                diff_out=$(git -C "$root" --no-pager diff --no-ext-diff --no-textconv --no-color --unified=3 --no-index -- /dev/null "./$rel") || [ "$?" -eq 1 ] || exit 1
+                diff_out=$(git -C "$root" --no-pager diff --no-ext-diff --no-textconv --no-color \(branchContext) --no-index -- /dev/null "./$rel") || [ "$?" -eq 1 ] || exit 1
             fi
             """
         } else {
@@ -403,12 +465,12 @@ public struct SSHControlMasterAdapter: RemoteSource {
             printf '%s%s%s' "$separator" "$oversized" "$separator"
             \(baseRef != nil ? branchDiff + "\nprintf '%s' \"$diff_out\"" : """
             if [ "$oversized" -eq 0 ] && [ -n "$root" ]; then
-                diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$file" 2>/dev/null)
+                diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color \(regularContext) HEAD -- "$file" 2>/dev/null)
                 if [ -z "$diff_out" ]; then
-                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 --cached -- "$file" 2>/dev/null)
+                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color \(regularContext) --cached -- "$file" 2>/dev/null)
                 fi
                 if [ -z "$diff_out" ]; then
-                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 -- "$file" 2>/dev/null)
+                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color \(regularContext) -- "$file" 2>/dev/null)
                 fi
                 printf '%s' "$diff_out"
             fi
@@ -419,7 +481,7 @@ public struct SSHControlMasterAdapter: RemoteSource {
             \(baseRef != nil ? branchDiff : """
             rel=$canonical
             case "$canonical" in "$root"/*) rel=${canonical#"$root"/} ;; esac
-            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$rel" 2>/dev/null)
+            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color \(regularContext) HEAD -- "$rel" 2>/dev/null)
             """)
             [ -n "$diff_out" ] || { printf 'Cannot read %s\\n' "$path" >&2; exit 1; }
             printf '%s%s%s%s%s0%s\(baseRef == nil ? "0" : "deleted")%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$separator" "$separator" "$diff_out" "$separator"

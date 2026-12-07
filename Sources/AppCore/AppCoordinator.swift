@@ -16,7 +16,8 @@ public final class AppCoordinator {
     private var activeInboxID: UUID?
     private var pendingReviews: [UUID: PendingReview] = [:]
     private var inspectedImages: [String: (LoadedDocument, GlanceTarget)] = [:]
-    private var currentPresentation: (document: LoadedDocument, target: GlanceTarget)?
+    private var noteImageKeys: [UUID: String] = [:]
+    private var currentPresentation: (key: String, document: LoadedDocument, target: GlanceTarget)?
 
     private struct ActiveReview {
         let request: ReviewRequest
@@ -32,6 +33,12 @@ public final class AppCoordinator {
 
     public private(set) var inbox = ReviewInbox()
     public var onInboxChange: (@MainActor (Int) -> Void)?
+    public var onSettingsChange: (@MainActor () -> Void)?
+    public var onHotkeyChange: (@MainActor (HotkeySpec) -> Void)?
+    public var onOpenSettings: (@MainActor () -> Void)? {
+        get { hud.onOpenSettings }
+        set { hud.onOpenSettings = newValue }
+    }
     public private(set) var recentTargets: [GlanceTarget]
     public private(set) var warmSummonCount = 0
     public private(set) var lastSummonLatencyMs: Double?
@@ -39,7 +46,46 @@ public final class AppCoordinator {
     private static let recentKey = "recentTargets"
     private static let autoEnterKey = "autoEnter"
     private static let binaryLimitKey = "maxBinaryAssetMB"
+    private static let appearanceKey = "hudAppearance"
+    private static let hotkeyKey = "inboxHotkey"
     private static let bytesPerMB = 1024 * 1024
+
+    public var appearance: HUDAppearanceSettings {
+        get {
+            guard let data = defaults.data(forKey: Self.appearanceKey),
+                  let saved = try? JSONDecoder().decode(HUDAppearanceSettings.self, from: data) else {
+                return HUDAppearanceSettings()
+            }
+            return Self.normalizedAppearance(saved)
+        }
+        set {
+            let value = Self.normalizedAppearance(newValue)
+            guard value != appearance, let data = try? JSONEncoder().encode(value) else { return }
+            defaults.set(data, forKey: Self.appearanceKey)
+            hud.applyAppearance(value)
+            onSettingsChange?()
+        }
+    }
+
+    public var inboxHotkey: HotkeySpec {
+        get {
+            defaults.data(forKey: Self.hotkeyKey)
+                .flatMap { try? JSONDecoder().decode(HotkeySpec.self, from: $0) }
+                ?? .defaultInboxHotkey
+        }
+        set {
+            guard newValue != inboxHotkey, let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: Self.hotkeyKey)
+            onHotkeyChange?(newValue)
+        }
+    }
+
+    private static func normalizedAppearance(_ value: HUDAppearanceSettings) -> HUDAppearanceSettings {
+        HUDAppearanceSettings(
+            fontFamily: value.fontFamily, fontSize: value.fontSize, theme: value.theme,
+            diffContextLines: value.diffContextLines
+        )
+    }
 
     public var autoEnter: Bool {
         get { defaults.bool(forKey: Self.autoEnterKey) }
@@ -76,21 +122,29 @@ public final class AppCoordinator {
         let saved = defaults.data(forKey: Self.recentKey)
         let targets = saved.flatMap { try? JSONDecoder().decode([GlanceTarget].self, from: $0) }
         recentTargets = Array((targets ?? []).prefix(10))
-        hud.onCaptureSnapshot = { [weak self] path, pngData in
-            self?.recordSnapshot(path: path, pngData: pngData)
+        hud.applyAppearance(appearance)
+        hud.onCaptureSnapshot = { [weak self] key, pngData in
+            self?.recordSnapshot(key: key, pngData: pngData)
+        }
+        hud.onBindNote = { [weak self] id, key in
+            self?.noteImageKeys[id] = key
         }
     }
 
-    private func recordSnapshot(path: String, pngData: Data) {
-        if var existing = inspectedImages[path] {
-            existing.0.binaryData = pngData
-            inspectedImages[path] = existing
+    private func recordSnapshot(key: String, pngData: Data) {
+        if var current = currentPresentation, current.key == key || current.document.resolvedPath == key {
+            current.document.binaryData = pngData
+            currentPresentation = current
+            inspectedImages[key] = (current.document, current.target)
+            if current.key != key {
+                inspectedImages[current.key] = (current.document, current.target)
+            }
             return
         }
-        guard var current = currentPresentation, current.document.resolvedPath == path else { return }
-        current.document.binaryData = pngData
-        currentPresentation = current
-        inspectedImages[path] = (current.document, current.target)
+        if var existing = inspectedImages[key] {
+            existing.0.binaryData = pngData
+            inspectedImages[key] = existing
+        }
     }
 
     public func handle(_ request: IPCRequest) async -> IPCResponse {
@@ -233,6 +287,7 @@ public final class AppCoordinator {
         activeReview = nil
         activeInboxID = nil
         inspectedImages.removeAll()
+        noteImageKeys.removeAll()
         currentPresentation = nil
         review?.monitor?.cancel()
         if let id = review?.request.reviewID, !preserveReview {
@@ -329,6 +384,7 @@ public final class AppCoordinator {
         let source = self.source
         var fetchTarget = target
         if fetchTarget.maxBinaryBytes == nil { fetchTarget.maxBinaryBytes = maxBinaryAssetMB * Self.bytesPerMB }
+        if fetchTarget.diffContextLines == nil { fetchTarget.diffContextLines = appearance.diffContextLines }
         fetchTask = Task { [weak self] in
             do {
                 var document = try await source.fetch(target: fetchTarget)
@@ -342,7 +398,7 @@ public final class AppCoordinator {
                     document.candidates = review.candidates
                     self.activeReview = review
                 }
-                self.present(document, target: target, frame: frame, session: session)
+                self.present(document, target: target, frame: frame, session: session, reviewIndex: reviewIndex)
             } catch {
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
                 if let transportError = error as? TransportError, case .noBranchChanges = transportError {
@@ -378,7 +434,9 @@ public final class AppCoordinator {
         }
     }
 
-    private func present(_ document: LoadedDocument, target: GlanceTarget, frame: CGRect?, session: UUID) {
+    private func present(
+        _ document: LoadedDocument, target: GlanceTarget, frame: CGRect?, session: UUID, reviewIndex: Int? = nil
+    ) {
         var resolved = target
         resolved.path = document.resolvedPath
         resolved.line = document.target.line ?? target.line
@@ -390,8 +448,12 @@ public final class AppCoordinator {
         }
         let inspectedTarget = resolved
         remember(inspectedTarget)
-        currentPresentation = (document, inspectedTarget)
-        if case .image = document.kind { inspectedImages[document.resolvedPath] = (document, inspectedTarget) }
+        let presentationKey = reviewIndex.map { "candidate:\($0):\(document.resolvedPath)" } ?? document.resolvedPath
+        currentPresentation = (key: presentationKey, document: document, target: inspectedTarget)
+        if case .image = document.kind {
+            inspectedImages[presentationKey] = (document, inspectedTarget)
+            if reviewIndex == nil { inspectedImages[document.resolvedPath] = (document, inspectedTarget) }
+        }
 
         let selectCandidate: @Sendable (ExtractedCandidate) -> Void = { [weak self] candidate in
             Task { @MainActor in
@@ -423,11 +485,15 @@ public final class AppCoordinator {
                         let id = request.reviewID
                         self.pendingReviews[id]?.timeout.cancel()
                         let images = self.inspectedImages
+                        let noteKeys = self.noteImageKeys
                         self.endSession(preserveReview: true)
                         self.hud.dismiss()
                         self.finishInboxItem(id)
                         let closedSession = self.session
-                        let enriched = await self.enriched(notes, document: document, target: inspectedTarget, images: images)
+                        let enriched = await self.enriched(
+                            notes, document: document, target: inspectedTarget,
+                            presentationKey: presentationKey, images: images, noteKeys: noteKeys
+                        )
                         self.finishInboxItem(id, response: Self.reviewResponse(id, decision: decision, notes: enriched))
                         if !request.wait, decision == .changesRequested, !enriched.isEmpty {
                             await self.inject(
@@ -450,11 +516,15 @@ public final class AppCoordinator {
                 Task { @MainActor in
                     guard let self, self.session == session else { return }
                     let images = self.inspectedImages
+                    let noteKeys = self.noteImageKeys
                     self.close()
                     guard !notes.isEmpty else { return }
                     if let inboxID { self.finishInboxItem(inboxID) }
                     let closedSession = self.session
-                    let enriched = await self.enriched(notes, document: document, target: inspectedTarget, images: images)
+                    let enriched = await self.enriched(
+                        notes, document: document, target: inspectedTarget,
+                        presentationKey: presentationKey, images: images, noteKeys: noteKeys
+                    )
                     await self.inject(
                         enriched, target: inspectedTarget, autoEnter: self.autoEnter || requestedAutoEnter,
                         frame: frame, session: closedSession
@@ -474,18 +544,20 @@ public final class AppCoordinator {
 
     private func enriched(
         _ notes: [SteeringNote], document: LoadedDocument, target: GlanceTarget,
-        images: [String: (LoadedDocument, GlanceTarget)]
+        presentationKey: String, images: [String: (LoadedDocument, GlanceTarget)], noteKeys: [UUID: String]
     ) async -> [SteeringNote] {
-        // A HUD session can keep image notes from earlier files as the user switches previews.
-        func imagePath(_ note: SteeringNote) -> String {
-            images[note.path] == nil ? document.resolvedPath : note.path
+        // A HUD session can keep image/web notes from earlier candidates as the user switches previews.
+        func imageKey(_ note: SteeringNote) -> String {
+            if let bound = noteKeys[note.id], images[bound] != nil { return bound }
+            if images[note.path] != nil { return note.path }
+            return presentationKey
         }
         var remaining = notes[...]
         var result: [SteeringNote] = []
         while let first = remaining.first {
-            let path = imagePath(first)
-            let group = remaining.prefix { imagePath($0) == path }
-            let (sourceDocument, sourceTarget) = images[path] ?? (document, target)
+            let key = imageKey(first)
+            let group = remaining.prefix { imageKey($0) == key }
+            let (sourceDocument, sourceTarget) = images[key] ?? (document, target)
             result += await enrichNotes(Array(group), sourceDocument, sourceTarget)
             remaining = remaining[group.endIndex...]
         }

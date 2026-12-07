@@ -20,7 +20,7 @@ struct HUDContentView: View {
                     HUDStatusView(icon: "exclamationmark.circle", title: "Can’t open preview", detail: message)
                 case let .document(document):
                     content(document)
-                        .id(document.resolvedPath)
+                        .id(session.activeViewID)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -38,6 +38,8 @@ struct HUDContentView: View {
             }
             if !session.queue.notes.isEmpty || session.queue.draft != nil {
                 NoteTray(session: session)
+            } else if session.document != nil {
+                actionFooter
             }
         }
     }
@@ -80,6 +82,17 @@ struct HUDContentView: View {
                                help: isJSON || navigation.isDiff ? "Toggle preview" : "Toggle preview (P)",
                                action: session.togglePreview)
                 }
+            }
+            if session.onOpenSettings != nil {
+                Button(action: { session.onOpenSettings?() }) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 22, height: 22)
+                        .background(.primary.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+                .accessibilityLabel("Settings")
             }
             Button(action: { session.close?() }) {
                 Image(systemName: "xmark")
@@ -154,7 +167,7 @@ struct HUDContentView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Text("\(index + 1)").monospacedDigit().foregroundStyle(.secondary)
-                                Text(URL(fileURLWithPath: candidate.resolvedPath).lastPathComponent).lineLimit(1)
+                                Text(session.candidateLabel(candidate)).lineLimit(1)
                             }
                             .font(.system(size: 11, weight: index == session.candidateIndex ? .semibold : .regular))
                             .padding(.horizontal, 8)
@@ -183,7 +196,7 @@ struct HUDContentView: View {
         case .image:
             ImageAnnotatorView(session: session, data: document.binaryData, beforeData: document.beforeBinaryData)
         case let .webURL(url):
-            HUDStatusView(icon: "globe", title: url.absoluteString, detail: "Web preview loading…")
+            WebPreviewView(session: session, url: url)
         case let .binaryUnsupported(size):
             let actual = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
             HUDStatusView(icon: "doc.fill", title: "Binary file",
@@ -209,6 +222,7 @@ struct HUDContentView: View {
     private var headerIcon: String {
         switch session.document?.kind {
         case .image: "photo"
+        case .webURL: "globe"
         case .json: "curlybraces"
         case .markdown: "doc.richtext"
         case .code: "chevron.left.forwardslash.chevron.right"
@@ -232,6 +246,28 @@ struct HUDContentView: View {
             .padding(.vertical, 3)
             .background(.primary.opacity(0.07), in: Capsule())
             .fixedSize()
+    }
+
+    private var actionFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Button(action: session.composeSelection) {
+                    Label("Add Note (↩)", systemImage: "text.bubble")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Add a steering note on the current selection (Return)")
+                Spacer(minLength: 8)
+                Text("↩ Note · ⌘↩ Send · ⌘, Settings · Esc Close")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
     }
 
     private func modeButton(_ title: String, selected: Bool, help: String, action: @escaping () -> Void) -> some View {

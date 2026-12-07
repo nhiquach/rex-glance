@@ -5,11 +5,28 @@ import SwiftUI
 struct CodeDiffView: View {
     let session: HUDSession
     let navigation: CodeNavigation
+    @Environment(\.glanceAppearance) private var appearance
     @State private var rowFrames: [CodeNavigation.RowID: CGRect] = [:]
     @State private var dragOrigin: CodeNavigation.RowID?
 
     private static let coordinateSpace = "glanceCodeRows"
     private static let composerID = "glanceCodeComposer"
+
+    private var codeFont: Font {
+        if appearance.fontFamily == HUDAppearanceSettings.systemFontFamily {
+            .system(size: appearance.fontSize, design: .monospaced)
+        } else {
+            .custom(appearance.fontFamily, size: appearance.fontSize)
+        }
+    }
+
+    private var gutterWidth: CGFloat {
+        max(44, 4 * max(10, appearance.fontSize - 1))
+    }
+
+    private var codeInset: CGFloat {
+        (gutterWidth + 3) * (navigation.isDiff ? 2 : 1) + 21
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -40,7 +57,7 @@ struct CodeDiffView: View {
                 }
             }
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(codeFont)
         .background(.black.opacity(0.045))
     }
 
@@ -52,7 +69,7 @@ struct CodeDiffView: View {
         }
         let span = callout.startLine == callout.endLine
             ? "L\(callout.startLine)" : "L\(callout.startLine)–\(callout.endLine)"
-        let inset: CGFloat = navigation.isDiff ? 115 : 68
+        let inset = codeInset
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: appearance.icon)
                 .foregroundStyle(appearance.tint)
@@ -159,6 +176,10 @@ struct CodeDiffView: View {
                 }
             }
             .onEnded { _ in dragOrigin = nil })
+        .onTapGesture(count: 2) {
+            session.navigation?.select(row.id, extending: false)
+            session.composeSelection()
+        }
         .accessibilityAction(named: Text("Select line")) {
             session.navigation?.select(row.id, extending: false)
         }
@@ -166,9 +187,10 @@ struct CodeDiffView: View {
 
     private func gutter(_ number: Int?) -> some View {
         Text(number.map(String.init) ?? "")
+            .font(.system(size: max(10, appearance.fontSize - 1), design: .monospaced))
             .foregroundStyle(.secondary)
             .monospacedDigit()
-            .frame(width: 44, alignment: .trailing)
+            .frame(width: gutterWidth, alignment: .trailing)
             .padding(.trailing, 3)
             .accessibilityHidden(true)
     }
@@ -213,8 +235,8 @@ struct CodeDiffView: View {
                         .id(Self.composerID)
                 }
             }
-            .frame(width: max(120, width - (navigation.isDiff ? 128 : 81)), alignment: .leading)
-            .padding(.leading, navigation.isDiff ? 115 : 68)
+            .frame(width: max(120, width - codeInset - 13), alignment: .leading)
+            .padding(.leading, codeInset)
             .padding(.vertical, 4)
         }
     }
