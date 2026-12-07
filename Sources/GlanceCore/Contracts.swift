@@ -12,6 +12,11 @@ public enum GlanceConstants {
         return home.appendingPathComponent("Library/Caches/RexGlance", isDirectory: true)
     }
 
+    public static var applicationSupportDirectory: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Library/Application Support/RexGlance", isDirectory: true)
+    }
+
     public static var socketPath: String {
         cacheDirectory.appendingPathComponent("hud.sock").path
     }
@@ -154,6 +159,7 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
     public var actions: [ReviewAction]
     public var wait: Bool
     public var timeoutSeconds: Double?
+    public var idempotencyKey: String?
 
     public init(
         reviewID: UUID = UUID(),
@@ -161,7 +167,8 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
         question: String? = nil,
         actions: [ReviewAction] = [.approve, .requestChanges],
         wait: Bool = true,
-        timeoutSeconds: Double? = nil
+        timeoutSeconds: Double? = nil,
+        idempotencyKey: String? = nil
     ) {
         self.reviewID = reviewID
         self.targets = targets
@@ -169,6 +176,96 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
         self.actions = actions
         self.wait = wait
         self.timeoutSeconds = timeoutSeconds
+        self.idempotencyKey = idempotencyKey
+    }
+}
+
+public enum ReviewReceiptState: String, Codable, Sendable, Equatable {
+    case pending
+    case completed
+    case expired
+}
+
+public struct CropAttachmentSummary: Codable, Sendable, Equatable {
+    public var noteID: UUID
+    public var status: CropAttachmentStatus
+    public var path: String?
+    public var error: String?
+
+    public init(noteID: UUID, status: CropAttachmentStatus, path: String? = nil, error: String? = nil) {
+        self.noteID = noteID
+        self.status = status
+        self.path = path
+        self.error = error
+    }
+}
+
+public struct ReviewReceipt: Codable, Sendable, Equatable {
+    public var reviewID: UUID
+    public var idempotencyKey: String?
+    public var state: ReviewReceiptState
+    public var createdAt: Date
+    public var deadlineAt: Date?
+    public var completedAt: Date?
+    public var hasParkedDraft: Bool
+    public var result: ReviewResult?
+    public var attachmentStatus: [CropAttachmentSummary]?
+
+    public init(
+        reviewID: UUID,
+        idempotencyKey: String? = nil,
+        state: ReviewReceiptState,
+        createdAt: Date = Date(),
+        deadlineAt: Date? = nil,
+        completedAt: Date? = nil,
+        hasParkedDraft: Bool = false,
+        result: ReviewResult? = nil,
+        attachmentStatus: [CropAttachmentSummary]? = nil
+    ) {
+        self.reviewID = reviewID
+        self.idempotencyKey = idempotencyKey
+        self.state = state
+        self.createdAt = createdAt
+        self.deadlineAt = deadlineAt
+        self.completedAt = completedAt
+        self.hasParkedDraft = hasParkedDraft
+        self.result = result
+        self.attachmentStatus = attachmentStatus
+    }
+}
+
+public struct ParkedDraftSnapshot: Codable, Sendable, Equatable {
+    public var notes: [SteeringNote]
+    public var draftPath: String?
+    public var draftAnchor: SteeringAnchor?
+    public var draftText: String
+    public var draftElement: DOMElementInfo?
+    public var activeCandidateIndex: Int?
+    public var cursorLine: Int?
+    public var snapshotArtifactPaths: [String: String]
+
+    public init(
+        notes: [SteeringNote] = [],
+        draftPath: String? = nil,
+        draftAnchor: SteeringAnchor? = nil,
+        draftText: String = "",
+        draftElement: DOMElementInfo? = nil,
+        activeCandidateIndex: Int? = nil,
+        cursorLine: Int? = nil,
+        snapshotArtifactPaths: [String: String] = [:]
+    ) {
+        self.notes = notes
+        self.draftPath = draftPath
+        self.draftAnchor = draftAnchor
+        self.draftText = draftText
+        self.draftElement = draftElement
+        self.activeCandidateIndex = activeCandidateIndex
+        self.cursorLine = cursorLine
+        self.snapshotArtifactPaths = snapshotArtifactPaths
+    }
+
+    public var hasDraftOrNotes: Bool {
+        !notes.isEmpty || draftAnchor != nil || !draftText.isEmpty
     }
 }
 
@@ -373,6 +470,7 @@ public struct InboxItem: Codable, Sendable, Equatable, Identifiable {
 public enum IPCCommand: String, Codable, Sendable, Equatable {
     case open
     case review
+    case reviewStatus = "review_status"
     case inbox
     case inboxNext = "inbox_next"
     case ping
@@ -384,17 +482,29 @@ public struct IPCRequest: Codable, Sendable, Equatable {
     public var command: IPCCommand
     public var target: GlanceTarget?
     public var review: ReviewRequest?
+    public var reviewID: UUID?
+    public var idempotencyKey: String?
+    public var wait: Bool?
+    public var timeoutSeconds: Double?
     public var sentAtEpochMs: Double?
 
     public init(
         command: IPCCommand,
         target: GlanceTarget? = nil,
         review: ReviewRequest? = nil,
+        reviewID: UUID? = nil,
+        idempotencyKey: String? = nil,
+        wait: Bool? = nil,
+        timeoutSeconds: Double? = nil,
         sentAtEpochMs: Double? = nil
     ) {
         self.command = command
         self.target = target
         self.review = review
+        self.reviewID = reviewID
+        self.idempotencyKey = idempotencyKey
+        self.wait = wait
+        self.timeoutSeconds = timeoutSeconds
         self.sentAtEpochMs = sentAtEpochMs
     }
 }
@@ -404,7 +514,10 @@ public struct IPCResponse: Codable, Sendable, Equatable {
     public var message: String?
     public var latencyMs: Double?
     public var recentTargets: [String]?
+    public var reviewID: UUID?
     public var reviewResult: ReviewResult?
+    public var reviewReceipt: ReviewReceipt?
+    public var conflict: Bool?
     public var inboxItems: [InboxItem]?
     public var lastDelivery: DeliveryOutcome?
     public var summonMetrics: SummonMetrics?
@@ -414,7 +527,10 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         message: String? = nil,
         latencyMs: Double? = nil,
         recentTargets: [String]? = nil,
+        reviewID: UUID? = nil,
         reviewResult: ReviewResult? = nil,
+        reviewReceipt: ReviewReceipt? = nil,
+        conflict: Bool? = nil,
         inboxItems: [InboxItem]? = nil,
         lastDelivery: DeliveryOutcome? = nil,
         summonMetrics: SummonMetrics? = nil
@@ -423,7 +539,10 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         self.message = message
         self.latencyMs = latencyMs
         self.recentTargets = recentTargets
+        self.reviewID = reviewID
         self.reviewResult = reviewResult
+        self.reviewReceipt = reviewReceipt
+        self.conflict = conflict
         self.inboxItems = inboxItems
         self.lastDelivery = lastDelivery
         self.summonMetrics = summonMetrics
@@ -877,6 +996,9 @@ public protocol HUDPresenting: AnyObject {
     func updateInboxItems(_ items: [InboxItem], activeID: UUID?)
     func updateDeliveryNotice(_ outcome: DeliveryOutcome?)
     func updateReloadResult(_ document: LoadedDocument)
+    func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot?
+    func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID)
+    func exportActiveSnapshots(for reviewID: UUID) -> [String: Data]
 }
 
 public extension HUDPresenting {
@@ -948,6 +1070,12 @@ public extension HUDPresenting {
     func updateDeliveryNotice(_ outcome: DeliveryOutcome?) {}
 
     func updateReloadResult(_ document: LoadedDocument) {}
+
+    func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot? { nil }
+
+    func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID) {}
+
+    func exportActiveSnapshots(for reviewID: UUID) -> [String: Data] { [:] }
 
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?) {
         showError("\(title)\n\(detail)", anchorFrame: anchorFrame)

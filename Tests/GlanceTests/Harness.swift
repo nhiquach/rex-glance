@@ -75,6 +75,8 @@ struct GlanceTestsMain {
         InboxLifecycleTests.register(runner)
         DeliveryAndJumpTests.register(runner)
         SearchSwitcherTests.register(runner)
+        JournalReceiptTests.register(runner)
+        ReceiptClientTests.register(runner)
         let code = await runner.run(filter: filter)
         exit(code)
     }

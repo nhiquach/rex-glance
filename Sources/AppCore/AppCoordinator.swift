@@ -234,6 +234,8 @@ public final class AppCoordinator {
             }
             enqueueReview(review, target: target)
             return .init(ok: true, message: activeInboxID == review.reviewID ? "Review summoned" : "Review queued")
+        case .reviewStatus:
+            return .init(ok: false, message: "Review status lookup not yet implemented.")
         case .inbox:
             return .init(ok: true, inboxItems: inbox.items)
         case .inboxNext:
