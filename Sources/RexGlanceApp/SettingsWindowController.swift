@@ -296,6 +296,11 @@ private struct SettingsView: View {
                         ForEach(ThemeOverride.allCases, id: \.self) { Text($0.displayName).tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    if let rexPalette = resolvedTheme.palette {
+                        Text("Inheriting Rex theme: \(rexPalette.name)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Section("Code") {
                         Picker("Code Font", selection: appearanceBinding(\.fontFamily)) {
                             ForEach(Self.fontFamilies, id: \.self) { Text($0).tag($0) }
@@ -314,10 +319,15 @@ private struct SettingsView: View {
                         }
                         Text(verbatim: "let review = inbox.next()")
                             .font(previewFont)
+                            .foregroundStyle(resolvedTheme.palette?.content.swiftUIColor ?? .primary)
                             .environment(\.colorScheme, previewColorScheme)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(previewBackground, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(resolvedTheme.palette?.stroke.swiftUIColor ?? .clear, lineWidth: 1)
+                            }
                     }
                     Section("Diffs") {
                         Stepper(value: appearanceBinding(\.diffContextLines), in: HUDAppearanceSettings.diffContextRange) {
@@ -367,16 +377,19 @@ private struct SettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var resolvedTheme: (isDark: Bool, palette: RexThemePalette?) {
+        RexThemeLoader.resolve(override: model.appearance.theme, systemIsDark: colorScheme == .dark)
+    }
+
     private var previewColorScheme: ColorScheme {
-        switch model.appearance.theme {
-        case .system: colorScheme
-        case .dark: .dark
-        case .light: .light
-        }
+        resolvedTheme.isDark ? .dark : .light
     }
 
     private var previewBackground: Color {
-        previewColorScheme == .dark ? Color(white: 0.16) : Color(white: 0.94)
+        if let palette = resolvedTheme.palette {
+            return palette.terminalBackground.swiftUIColor
+        }
+        return previewColorScheme == .dark ? Color(white: 0.16) : Color(white: 0.94)
     }
 
     private var previewFont: Font {

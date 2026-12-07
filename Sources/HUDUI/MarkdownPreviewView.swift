@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MarkdownPreviewView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.glancePalette) private var palette
     let markdown: AttributedString
 
     private struct Block: Identifiable {
@@ -23,7 +24,7 @@ struct MarkdownPreviewView: View {
             .frame(maxWidth: .infinity)
             .textSelection(.enabled)
         }
-        .background(colorScheme == .dark ? Color.clear : Color.white)
+        .background(palette?.terminalBackground.swiftUIColor ?? (colorScheme == .dark ? Color.clear : Color.white))
     }
 
     private var blocks: [Block] {

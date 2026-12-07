@@ -6,6 +6,7 @@ struct CodeDiffView: View {
     let session: HUDSession
     let navigation: CodeNavigation
     @Environment(\.glanceAppearance) private var appearance
+    @Environment(\.glancePalette) private var palette
     @Environment(\.colorScheme) private var colorScheme
     @State private var rowFrames: [CodeNavigation.RowID: CGRect] = [:]
     @State private var dragOrigin: CodeNavigation.RowID?
@@ -59,8 +60,10 @@ struct CodeDiffView: View {
             }
         }
         .font(codeFont)
-        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.18))
-        .background(colorScheme == .dark ? Color.black.opacity(0.22) : Color.white)
+        .foregroundStyle(palette?.content.swiftUIColor
+            ?? (colorScheme == .dark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.18)))
+        .background(palette?.terminalBackground.swiftUIColor
+            ?? (colorScheme == .dark ? Color.black.opacity(0.22) : Color.white))
     }
 
     private func calloutCard(_ callout: AgentCallout, width: CGFloat) -> some View {
@@ -110,10 +113,11 @@ struct CodeDiffView: View {
             let hunk = navigation.hunks[index]
             Text("@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@  \(hunk.headerContext ?? "")")
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette?.contentSecondary.swiftUIColor ?? .secondary)
                 .padding(.horizontal, 12)
                 .frame(minWidth: width, minHeight: 24, alignment: .leading)
-                .background(colorScheme == .dark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0))
+                .background(palette?.surfaceRaised.swiftUIColor
+                    ?? (colorScheme == .dark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0)))
         case let .fold(range):
             let expanded = navigation.isExpanded(row.id)
             let label = "\(range.count) unchanged \(range.count == 1 ? "line" : "lines")"
@@ -142,8 +146,8 @@ struct CodeDiffView: View {
             gutter(line.newLineNumber)
             Text(line.kind == .addition ? "+" : line.kind == .deletion ? "−" : "")
                 .foregroundStyle(line.kind == .deletion
-                    ? (colorScheme == .dark ? Color.red : Color(red: 0.78, green: 0.14, blue: 0.16))
-                    : (colorScheme == .dark ? Color.green : Color(red: 0.10, green: 0.50, blue: 0.22)))
+                    ? (palette?.danger.swiftUIColor ?? (colorScheme == .dark ? Color.red : Color(red: 0.78, green: 0.14, blue: 0.16)))
+                    : (palette?.success.swiftUIColor ?? (colorScheme == .dark ? Color.green : Color(red: 0.10, green: 0.50, blue: 0.22))))
                 .frame(width: 20)
             highlightedText(line, id: row.id)
                 .fixedSize(horizontal: true, vertical: false)
@@ -153,11 +157,14 @@ struct CodeDiffView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if navigation.isSelected(row.id) {
-                Color.accentColor.opacity(navigation.hasExplicitSelection ? 0.22 : 0.10)
+                (palette?.accent.swiftUIColor ?? Color.accentColor)
+                    .opacity(navigation.hasExplicitSelection ? 0.22 : 0.10)
             } else if line.kind == .addition {
-                colorScheme == .dark ? Color.green.opacity(0.13) : Color(red: 0.88, green: 0.98, blue: 0.90)
+                palette?.successContainer.swiftUIColor
+                    ?? (colorScheme == .dark ? Color.green.opacity(0.13) : Color(red: 0.88, green: 0.98, blue: 0.90))
             } else if line.kind == .deletion {
-                colorScheme == .dark ? Color.red.opacity(0.14) : Color(red: 1.0, green: 0.91, blue: 0.91)
+                palette?.dangerContainer.swiftUIColor
+                    ?? (colorScheme == .dark ? Color.red.opacity(0.14) : Color(red: 1.0, green: 0.91, blue: 0.91))
             }
         }
         .contentShape(Rectangle())
@@ -192,7 +199,7 @@ struct CodeDiffView: View {
     private func gutter(_ number: Int?) -> some View {
         Text(number.map(String.init) ?? "")
             .font(.system(size: max(10, appearance.fontSize - 1), design: .monospaced))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(palette?.contentSecondary.swiftUIColor ?? .secondary)
             .monospacedDigit()
             .frame(width: gutterWidth, alignment: .trailing)
             .padding(.trailing, 3)
@@ -211,9 +218,16 @@ struct CodeDiffView: View {
         let resolvedAppearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
         var text = AttributedString()
         let source = attributed.string as NSString
-        attributed.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: attributed.length)) { color, range, _ in
+        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
             var span = AttributedString(source.substring(with: range))
-            if let color = color as? NSColor {
+            if let palette {
+                if let styleName = attrs[.glanceSyntaxStyle] as? String,
+                   let tokenColor = palette.syntax.color(for: styleName) {
+                    span.foregroundColor = tokenColor.swiftUIColor
+                } else {
+                    span.foregroundColor = palette.content.swiftUIColor
+                }
+            } else if let color = attrs[.foregroundColor] as? NSColor {
                 var resolved = color
                 resolvedAppearance?.performAsCurrentDrawingAppearance {
                     resolved = color.usingColorSpace(.sRGB) ?? color

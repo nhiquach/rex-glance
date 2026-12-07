@@ -155,6 +155,74 @@ enum SettingsTests {
             token?.invalidate()
             try expectEqual(explicitRemoved, 1)
         }
+
+        runner.test("settings", "RexThemeLoader parses Rex themes and resolves Match Rex, System, Dark, and Light") {
+            let dir = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let themesURL = dir.appendingPathComponent("themes.json")
+            let fixture = """
+            [
+              {
+                "id": "merino-dark",
+                "name": "Merino Dark",
+                "appearance": "dark",
+                "source": {
+                  "background": "#0d1117",
+                  "foreground": "#e6edf3",
+                  "cursor": "#2f81f7",
+                  "ansi": ["#111111","#ff5555","#50fa7b","#f1fa8c","#6272a4","#ff79c6","#8be9fd","#f8f8f2","#6272a4","#ff6e6e","#69ff94","#ffffa5","#d6acff","#ff92df","#a4ffff","#ffffff"]
+                },
+                "semantic": {
+                  "canvas": {"colorSpace":"display-p3","red":0.05,"green":0.06,"blue":0.07,"alpha":1},
+                  "terminalBackground": {"colorSpace":"display-p3","red":0.06,"green":0.07,"blue":0.09,"alpha":1},
+                  "content": {"colorSpace":"display-p3","red":0.91,"green":0.93,"blue":0.95,"alpha":1}
+                }
+              },
+              {
+                "id": "alpine-milk",
+                "name": "Alpine Milk",
+                "appearance": "light",
+                "source": {
+                  "background": "#fafafa",
+                  "foreground": "#333940",
+                  "cursor": "#4a90d9",
+                  "ansi": ["#333940","#c94f46","#4a9256","#b28422","#3d7cc9","#8a5fb0","#2e8fa0","#d7dade","#757d86","#e0655b","#58ab66","#c9982e","#5292dd","#a075c6","#3ba6b8","#ffffff"]
+                }
+              }
+            ]
+            """
+            try Data(fixture.utf8).write(to: themesURL)
+
+            let suite = "Glance.RexThemeTests.\(UUID())"
+            let rexDefaults = try requireDefaults(suite)
+            defer { rexDefaults.removePersistentDomain(forName: suite) }
+            rexDefaults.set("dark", forKey: "Workspace.appearance")
+            rexDefaults.set("merino-dark", forKey: "Workspace.darkThemeID")
+            rexDefaults.set("alpine-milk", forKey: "Workspace.lightThemeID")
+
+            let matchRex = RexThemeLoader.resolve(override: .rex, systemIsDark: false, defaults: rexDefaults, themesFileURL: themesURL)
+            try expect(matchRex.isDark)
+            try expectEqual(matchRex.palette?.id, "merino-dark")
+            try expectEqual(matchRex.palette?.name, "Merino Dark")
+            try expect(matchRex.palette?.canvas.isDisplayP3 == true)
+
+            let forcedLight = RexThemeLoader.resolve(override: .light, systemIsDark: true, defaults: rexDefaults, themesFileURL: themesURL)
+            try expect(!forcedLight.isDark)
+            try expectEqual(forcedLight.palette?.id, "alpine-milk")
+            try expectEqual(forcedLight.palette?.name, "Alpine Milk")
+
+            rexDefaults.set("light", forKey: "Workspace.appearance")
+            let matchRexLight = RexThemeLoader.resolve(override: .rex, systemIsDark: true, defaults: rexDefaults, themesFileURL: themesURL)
+            try expect(!matchRexLight.isDark)
+            try expectEqual(matchRexLight.palette?.id, "alpine-milk")
+
+            let missing = RexThemeLoader.resolve(
+                override: .dark, systemIsDark: false, defaults: rexDefaults,
+                themesFileURL: dir.appendingPathComponent("missing.json")
+            )
+            try expect(missing.isDark)
+            try expectEqual(missing.palette, nil)
+        }
     }
 
     @MainActor

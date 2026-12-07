@@ -7,10 +7,19 @@ private struct GlanceAppearanceKey: EnvironmentKey {
     static let defaultValue = HUDAppearanceSettings()
 }
 
+private struct GlancePaletteKey: EnvironmentKey {
+    static let defaultValue: RexThemePalette? = nil
+}
+
 extension EnvironmentValues {
     var glanceAppearance: HUDAppearanceSettings {
         get { self[GlanceAppearanceKey.self] }
         set { self[GlanceAppearanceKey.self] = newValue }
+    }
+
+    var glancePalette: RexThemePalette? {
+        get { self[GlancePaletteKey.self] }
+        set { self[GlancePaletteKey.self] = newValue }
     }
 }
 
@@ -19,16 +28,8 @@ extension EnvironmentValues {
 private final class PanelContent {
     var session: HUDSession?
     var appearance = HUDAppearanceSettings()
-}
-
-private extension ThemeOverride {
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: nil
-        case .dark: .dark
-        case .light: .light
-        }
-    }
+    var palette: RexThemePalette?
+    var resolvedIsDark = true
 }
 
 private struct PanelRootView: View {
@@ -39,18 +40,29 @@ private struct PanelRootView: View {
             ThemedHUDContainer(session: session)
                 .id(ObjectIdentifier(session))
                 .environment(\.glanceAppearance, content.appearance)
-                .preferredColorScheme(content.appearance.theme.preferredColorScheme)
+                .environment(\.glancePalette, content.palette)
+                .preferredColorScheme(content.resolvedIsDark ? .dark : .light)
         }
     }
 }
 
 private struct ThemedHUDContainer: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.glancePalette) private var palette
     let session: HUDSession
 
     var body: some View {
         HUDContentView(session: session)
-            .background(colorScheme == .light ? Color(red: 0.97, green: 0.97, blue: 0.98) : .clear)
+            .foregroundStyle(palette?.content.swiftUIColor ?? .primary)
+            .tint(palette?.accent.swiftUIColor)
+            .background(backdrop)
+    }
+
+    private var backdrop: Color {
+        if let palette {
+            return palette.canvas.swiftUIColor
+        }
+        return colorScheme == .light ? Color(red: 0.97, green: 0.97, blue: 0.98) : .clear
     }
 }
 
@@ -73,21 +85,23 @@ public final class HUDWindowController: HUDPresenting {
         updatePanelTheme()
     }
 
-    private func updatePanelTheme() {
-        guard let panel else { return }
-        panel.appearance = windowAppearance
-        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        effectView?.material = isDark ? .hudWindow : .windowBackground
-        effectView?.layer?.borderColor = isDark
-            ? NSColor.white.withAlphaComponent(0.18).cgColor
-            : NSColor.black.withAlphaComponent(0.14).cgColor
+    private var systemIsDark: Bool {
+        NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
-    private var windowAppearance: NSAppearance? {
-        switch content.appearance.theme {
-        case .system: nil
-        case .dark: NSAppearance(named: .darkAqua)
-        case .light: NSAppearance(named: .aqua)
+    private func updatePanelTheme() {
+        let resolved = RexThemeLoader.resolve(override: content.appearance.theme, systemIsDark: systemIsDark)
+        content.resolvedIsDark = resolved.isDark
+        content.palette = resolved.palette
+        guard let panel else { return }
+        panel.appearance = NSAppearance(named: resolved.isDark ? .darkAqua : .aqua)
+        effectView?.material = resolved.isDark ? .hudWindow : .windowBackground
+        if let stroke = resolved.palette?.stroke {
+            effectView?.layer?.borderColor = stroke.nsColor.cgColor
+        } else {
+            effectView?.layer?.borderColor = resolved.isDark
+                ? NSColor.white.withAlphaComponent(0.18).cgColor
+                : NSColor.black.withAlphaComponent(0.14).cgColor
         }
     }
 
@@ -184,18 +198,24 @@ public final class HUDWindowController: HUDPresenting {
 
     private func makePanel() -> GlancePanel {
         let panel = GlancePanel()
-        panel.appearance = windowAppearance
+        let resolved = RexThemeLoader.resolve(override: content.appearance.theme, systemIsDark: systemIsDark)
+        content.resolvedIsDark = resolved.isDark
+        content.palette = resolved.palette
+        panel.appearance = NSAppearance(named: resolved.isDark ? .darkAqua : .aqua)
         let effect = NSVisualEffectView()
-        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        effect.material = isDark ? .hudWindow : .windowBackground
+        effect.material = resolved.isDark ? .hudWindow : .windowBackground
         effect.blendingMode = .behindWindow
         effect.state = .active
         effect.wantsLayer = true
         effect.layer?.cornerRadius = 14
         effect.layer?.masksToBounds = true
-        effect.layer?.borderColor = isDark
-            ? NSColor.white.withAlphaComponent(0.18).cgColor
-            : NSColor.black.withAlphaComponent(0.14).cgColor
+        if let stroke = resolved.palette?.stroke {
+            effect.layer?.borderColor = stroke.nsColor.cgColor
+        } else {
+            effect.layer?.borderColor = resolved.isDark
+                ? NSColor.white.withAlphaComponent(0.18).cgColor
+                : NSColor.black.withAlphaComponent(0.14).cgColor
+        }
         effect.layer?.borderWidth = 1 / max(1, panel.backingScaleFactor)
         effectView = effect
 

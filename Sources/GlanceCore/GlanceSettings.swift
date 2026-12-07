@@ -1,12 +1,14 @@
 import Foundation
 
 public enum ThemeOverride: String, Codable, Sendable, CaseIterable, Equatable, Hashable {
+    case rex
     case system
     case dark
     case light
 
     public var displayName: String {
         switch self {
+        case .rex: "Match Rex"
         case .system: "System"
         case .dark: "Dark"
         case .light: "Light"
@@ -84,7 +86,7 @@ public struct HUDAppearanceSettings: Codable, Sendable, Equatable, Hashable {
     public init(
         fontFamily: String = Self.systemFontFamily,
         fontSize: Double = Self.defaultFontSize,
-        theme: ThemeOverride = .system,
+        theme: ThemeOverride = .rex,
         diffContextLines: Int = Self.defaultDiffContextLines
     ) {
         self.fontFamily = fontFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

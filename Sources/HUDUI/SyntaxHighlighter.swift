@@ -8,6 +8,10 @@ import TreeSitterSwift
 import TreeSitterTypeScript
 import TreeSitterTSX
 
+extension NSAttributedString.Key {
+    static let glanceSyntaxStyle = NSAttributedString.Key("GlanceSyntaxStyle")
+}
+
 public struct SyntaxHighlighter: Sendable {
     enum Style: String, Sendable {
         case keyword, string, comment, type, function, number, property
@@ -68,7 +72,10 @@ public struct SyntaxHighlighter: Sendable {
             ].map { ($0, $0.color) })
             result.beginEditing()
             for token in tokens {
-                result.addAttribute(.foregroundColor, value: palette[token.style]!, range: token.range)
+                result.addAttributes([
+                    .foregroundColor: palette[token.style]!,
+                    .glanceSyntaxStyle: token.style.rawValue
+                ], range: token.range)
             }
             result.endEditing()
             return lines.map { range in
