@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: macOS Build, Test & Bundle
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print toolchain info
+        run: |
+          uname -m
+          sw_vers
+          swift --version
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+          key: ${{ runner.os }}-${{ runner.arch }}-spm-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-spm-
+
+      - name: Run GlanceTests
+        run: swift run GlanceTests
+
+      - name: Build and verify Rex Glance.app bundle
+        run: |
+          ./scripts/package-app.sh
+          test -f "dist/Rex Glance.app/Contents/Info.plist"
+          test -x "dist/Rex Glance.app/Contents/MacOS/RexGlanceApp"
+          test -x "dist/Rex Glance.app/Contents/MacOS/glance"
+          codesign --verify --deep --strict "dist/Rex Glance.app"
+          "dist/Rex Glance.app/Contents/MacOS/glance" --help > /dev/null

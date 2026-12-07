@@ -1,0 +1,228 @@
+import AppKit
+import GlanceCore
+import SwiftUI
+
+struct CodeDiffView: View {
+    let session: HUDSession
+    let navigation: CodeNavigation
+    @State private var rowFrames: [CodeNavigation.RowID: CGRect] = [:]
+    @State private var dragOrigin: CodeNavigation.RowID?
+
+    private static let coordinateSpace = "glanceCodeRows"
+    private static let composerID = "glanceCodeComposer"
+
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(navigation.rows) { row in
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(session.callouts(above: row)) { callout in
+                                    calloutCard(callout, width: geometry.size.width)
+                                }
+                                rowView(row, width: geometry.size.width)
+                            }
+                            .id(row.id)
+                        }
+                    }
+                    .padding(.vertical, 7)
+                    .coordinateSpace(name: Self.coordinateSpace)
+                    .onPreferenceChange(LineFrames.self) { rowFrames = $0 }
+                    .frame(minWidth: geometry.size.width)
+                }
+                .defaultScrollAnchor(.topLeading)
+                .onAppear { revealCursor(using: proxy) }
+                .onChange(of: session.scrollRequest) { revealCursor(using: proxy) }
+                .onChange(of: session.queue.draft?.id) {
+                    guard session.composerRow != nil, session.queue.draft != nil else { return }
+                    proxy.scrollTo(Self.composerID, anchor: .bottomLeading)
+                }
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .background(.black.opacity(0.045))
+    }
+
+    private func calloutCard(_ callout: AgentCallout, width: CGFloat) -> some View {
+        let appearance: (icon: String, tint: Color) = switch callout.severity {
+        case .info: ("sparkles", .blue)
+        case .warning: ("exclamationmark.triangle", .orange)
+        case .question: ("questionmark.circle", .purple)
+        }
+        let span = callout.startLine == callout.endLine
+            ? "L\(callout.startLine)" : "L\(callout.startLine)–\(callout.endLine)"
+        let inset: CGFloat = navigation.isDiff ? 115 : 68
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: appearance.icon)
+                .foregroundStyle(appearance.tint)
+                .accessibilityLabel(Text(callout.severity.rawValue.capitalized))
+            Text(span)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(appearance.tint.opacity(0.14), in: Capsule())
+            Text(verbatim: callout.message)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 12))
+        .padding(8)
+        .frame(width: max(120, width - inset - 13), alignment: .leading)
+        .background(appearance.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { session.selectCallout(callout) })
+        .accessibilityAction(named: Text("Select lines")) { session.selectCallout(callout) }
+        .help("Select lines for feedback (C)")
+        .padding(.leading, inset)
+        .padding(.vertical, 4)
+    }
+
+    private func revealCursor(using proxy: ScrollViewProxy) {
+        if let cursor = navigation.cursor {
+            proxy.scrollTo(cursor, anchor: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: CodeNavigation.Row, width: CGFloat) -> some View {
+        switch row.id {
+        case let .hunk(index):
+            let hunk = navigation.hunks[index]
+            Text("@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@  \(hunk.headerContext ?? "")")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .frame(minWidth: width, minHeight: 24, alignment: .leading)
+                .background(Color.accentColor.opacity(0.095))
+        case let .fold(range):
+            let expanded = navigation.isExpanded(row.id)
+            let label = "\(range.count) unchanged \(range.count == 1 ? "line" : "lines")"
+            Button { session.toggleFold(row.id) } label: {
+                Text(expanded ? "Hide \(label)" : "⋯ \(label) ⋯")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 13)
+                    .frame(minWidth: width, minHeight: 24, alignment: .leading)
+                    .background(navigation.cursor == row.id ? Color.accentColor.opacity(0.23) : .primary.opacity(0.045))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Collapse unchanged lines (Space)" : "Expand unchanged lines (Space)")
+        case .file, .change:
+            if let line = row.line {
+                lineView(row, line: line, width: width)
+                rowNotes(row, line: line, width: width)
+            }
+        }
+    }
+
+    private func lineView(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            if navigation.isDiff { gutter(line.oldLineNumber) }
+            gutter(line.newLineNumber)
+            Text(line.kind == .addition ? "+" : line.kind == .deletion ? "−" : "")
+                .foregroundStyle(line.kind == .deletion ? .red : .green)
+                .frame(width: 20)
+            highlightedText(line, id: row.id)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.trailing, 14)
+        }
+        .frame(minWidth: width, minHeight: 19, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if navigation.isSelected(row.id) {
+                Color.accentColor.opacity(navigation.hasExplicitSelection ? 0.24 : 0.10)
+            } else if line.kind == .addition {
+                Color.green.opacity(0.11)
+            } else if line.kind == .deletion {
+                Color.red.opacity(0.11)
+            }
+        }
+        .contentShape(Rectangle())
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: LineFrames.self,
+                                       value: [row.id: geometry.frame(in: .named(Self.coordinateSpace))])
+            }
+        }
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.coordinateSpace))
+            .onChanged { value in
+                if dragOrigin == nil {
+                    dragOrigin = row.id
+                    session.navigation?.select(row.id, extending: false)
+                }
+                if let hit = rowFrames.first(where: { _, frame in
+                    value.location.y >= frame.minY && value.location.y < frame.maxY
+                })?.key, hit != session.navigation?.cursor {
+                    session.navigation?.select(hit, extending: true)
+                }
+            }
+            .onEnded { _ in dragOrigin = nil })
+        .accessibilityAction(named: Text("Select line")) {
+            session.navigation?.select(row.id, extending: false)
+        }
+    }
+
+    private func gutter(_ number: Int?) -> some View {
+        Text(number.map(String.init) ?? "")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .frame(width: 44, alignment: .trailing)
+            .padding(.trailing, 3)
+            .accessibilityHidden(true)
+    }
+
+    private func highlightedText(_ line: DiffLine, id: CodeNavigation.RowID) -> Text {
+        let attributed: NSAttributedString?
+        if let number = line.newLineNumber, number > 0, session.code.indices.contains(number - 1),
+           session.code[number - 1].string == line.displayText {
+            attributed = session.code[number - 1]
+        } else {
+            attributed = session.deletedCode[id]
+        }
+        guard let attributed else { return Text(verbatim: line.displayText) }
+        var text = AttributedString()
+        let source = attributed.string as NSString
+        attributed.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: attributed.length)) { color, range, _ in
+            var span = AttributedString(source.substring(with: range))
+            if let color = color as? NSColor { span.foregroundColor = Color(nsColor: color) }
+            text.append(span)
+        }
+        return Text(text)
+    }
+
+    @ViewBuilder
+    private func rowNotes(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat) -> some View {
+        let notes = session.queue.notes.filter { note in
+            guard note.path == session.document?.resolvedPath, case let .lines(_, end, _) = note.anchor else { return false }
+            if let original = session.noteRows[note.id], navigation.hasRow(original) {
+                return original == row.id
+            }
+            return end == line.newLineNumber ||
+                (end == line.oldLineNumber && line.kind == .deletion &&
+                 !navigation.rows.contains { $0.line?.newLineNumber == end })
+        }
+        if !notes.isEmpty || (session.composerRow == row.id && session.queue.draft != nil) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(notes) { note in
+                    InlineNoteBadge(note: note) { session.edit(note, row: row.id) }
+                }
+                if session.composerRow == row.id, session.queue.draft != nil {
+                    InlineSteeringComposer(session: session)
+                        .id(Self.composerID)
+                }
+            }
+            .frame(width: max(120, width - (navigation.isDiff ? 128 : 81)), alignment: .leading)
+            .padding(.leading, navigation.isDiff ? 115 : 68)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private struct LineFrames: PreferenceKey {
+        static let defaultValue: [CodeNavigation.RowID: CGRect] = [:]
+        static func reduce(value: inout [CodeNavigation.RowID: CGRect], nextValue: () -> [CodeNavigation.RowID: CGRect]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+        }
+    }
+}

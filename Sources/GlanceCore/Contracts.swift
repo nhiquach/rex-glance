@@ -1,0 +1,542 @@
+import CoreGraphics
+import Foundation
+
+public enum GlanceConstants {
+    public static let appName = "Rex Glance"
+    public static let bundleID = "com.local.rex-glance"
+    public static let urlScheme = "glance"
+    public static let defaultMaxBinaryBytes = 15 * 1024 * 1024
+
+    public static var cacheDirectory: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Library/Caches/RexGlance", isDirectory: true)
+    }
+
+    public static var socketPath: String {
+        cacheDirectory.appendingPathComponent("hud.sock").path
+    }
+
+    public static var sshControlPathTemplate: String {
+        cacheDirectory.appendingPathComponent("ssh-%C").path
+    }
+}
+
+public enum TargetMode: String, Codable, Sendable, Equatable {
+    case auto
+    case diff
+    case file
+    case asset
+}
+
+public enum CalloutSeverity: String, Codable, Sendable, Equatable {
+    case info
+    case warning
+    case question
+}
+
+public struct AgentCallout: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: UUID
+    public var path: String?
+    public var startLine: Int
+    public var endLine: Int
+    public var message: String
+    public var severity: CalloutSeverity
+
+    public init(
+        id: UUID = UUID(),
+        path: String? = nil,
+        startLine: Int,
+        endLine: Int? = nil,
+        message: String,
+        severity: CalloutSeverity = .info
+    ) {
+        self.id = id
+        self.path = path
+        self.startLine = startLine
+        self.endLine = max(startLine, endLine ?? startLine)
+        self.message = message
+        self.severity = severity
+    }
+}
+
+public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
+    public var server: String?
+    public var blockID: String?
+    public var sessionID: String?
+    public var path: String?
+    public var line: Int?
+    public var column: Int?
+    public var pwd: String?
+    public var mode: TargetMode
+    public var fallbackClipboard: Bool
+    public var literalPath: Bool
+    public var maxBinaryBytes: Int?
+    public var callouts: [AgentCallout]
+    public var compareBeforePath: String?
+
+    public init(
+        server: String? = nil,
+        blockID: String? = nil,
+        sessionID: String? = nil,
+        path: String? = nil,
+        line: Int? = nil,
+        column: Int? = nil,
+        pwd: String? = nil,
+        mode: TargetMode = .auto,
+        fallbackClipboard: Bool = false,
+        literalPath: Bool = false,
+        maxBinaryBytes: Int? = nil,
+        callouts: [AgentCallout] = [],
+        compareBeforePath: String? = nil
+    ) {
+        self.server = server
+        self.blockID = blockID
+        self.sessionID = sessionID
+        self.path = path
+        self.line = line
+        self.column = column
+        self.pwd = pwd
+        self.mode = mode
+        self.fallbackClipboard = fallbackClipboard
+        self.literalPath = literalPath
+        self.maxBinaryBytes = maxBinaryBytes
+        self.callouts = callouts
+        self.compareBeforePath = compareBeforePath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case server, blockID, sessionID, path, line, column, pwd, mode, fallbackClipboard, literalPath, maxBinaryBytes, callouts, compareBeforePath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        server = try container.decodeIfPresent(String.self, forKey: .server)
+        blockID = try container.decodeIfPresent(String.self, forKey: .blockID)
+        sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID)
+        path = try container.decodeIfPresent(String.self, forKey: .path)
+        line = try container.decodeIfPresent(Int.self, forKey: .line)
+        column = try container.decodeIfPresent(Int.self, forKey: .column)
+        pwd = try container.decodeIfPresent(String.self, forKey: .pwd)
+        mode = try container.decodeIfPresent(TargetMode.self, forKey: .mode) ?? .auto
+        fallbackClipboard = try container.decodeIfPresent(Bool.self, forKey: .fallbackClipboard) ?? false
+        literalPath = try container.decodeIfPresent(Bool.self, forKey: .literalPath) ?? false
+        maxBinaryBytes = try container.decodeIfPresent(Int.self, forKey: .maxBinaryBytes)
+        callouts = try container.decodeIfPresent([AgentCallout].self, forKey: .callouts) ?? []
+        compareBeforePath = try container.decodeIfPresent(String.self, forKey: .compareBeforePath)
+    }
+}
+
+public enum ReviewAction: String, Codable, Sendable, Equatable {
+    case approve
+    case requestChanges = "request-changes"
+}
+
+public enum ReviewDecision: String, Codable, Sendable, Equatable {
+    case approved
+    case changesRequested = "changes_requested"
+    case dismissed
+    case timedOut = "timed_out"
+}
+
+public struct ReviewRequest: Codable, Sendable, Equatable {
+    public var reviewID: UUID
+    public var targets: [GlanceTarget]
+    public var question: String?
+    public var actions: [ReviewAction]
+    public var wait: Bool
+    public var timeoutSeconds: Double?
+
+    public init(
+        reviewID: UUID = UUID(),
+        targets: [GlanceTarget],
+        question: String? = nil,
+        actions: [ReviewAction] = [.approve, .requestChanges],
+        wait: Bool = true,
+        timeoutSeconds: Double? = nil
+    ) {
+        self.reviewID = reviewID
+        self.targets = targets
+        self.question = question
+        self.actions = actions
+        self.wait = wait
+        self.timeoutSeconds = timeoutSeconds
+    }
+}
+
+public struct ReviewResult: Codable, Sendable, Equatable {
+    public var reviewID: UUID
+    public var decision: ReviewDecision
+    public var notes: [SteeringNote]
+    public var formattedNotes: String
+
+    public init(
+        reviewID: UUID,
+        decision: ReviewDecision,
+        notes: [SteeringNote] = [],
+        formattedNotes: String = ""
+    ) {
+        self.reviewID = reviewID
+        self.decision = decision
+        self.notes = notes
+        self.formattedNotes = formattedNotes
+    }
+}
+
+public struct ReviewContext: Sendable, Equatable {
+    public var reviewID: UUID
+    public var question: String?
+    public var actions: [ReviewAction]
+
+    public init(
+        reviewID: UUID,
+        question: String? = nil,
+        actions: [ReviewAction] = [.approve, .requestChanges]
+    ) {
+        self.reviewID = reviewID
+        self.question = question
+        self.actions = actions
+    }
+}
+
+public enum InboxItemKind: String, Codable, Sendable, Equatable {
+    case reviewRequest = "review_request"
+    case programStatus = "program_status"
+}
+
+public struct InboxItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var kind: InboxItemKind
+    public var server: String?
+    public var sessionID: String?
+    public var blockID: String?
+    public var label: String
+    public var status: String
+    public var question: String?
+    public var createdAt: Date
+    public var target: GlanceTarget?
+    public var reviewRequest: ReviewRequest?
+
+    public init(
+        id: UUID = UUID(),
+        kind: InboxItemKind,
+        server: String? = nil,
+        sessionID: String? = nil,
+        blockID: String? = nil,
+        label: String,
+        status: String,
+        question: String? = nil,
+        createdAt: Date = Date(),
+        target: GlanceTarget? = nil,
+        reviewRequest: ReviewRequest? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.server = server
+        self.sessionID = sessionID
+        self.blockID = blockID
+        self.label = label
+        self.status = status
+        self.question = question
+        self.createdAt = createdAt
+        self.target = target
+        self.reviewRequest = reviewRequest
+    }
+}
+
+public enum IPCCommand: String, Codable, Sendable, Equatable {
+    case open
+    case review
+    case inbox
+    case inboxNext = "inbox_next"
+    case ping
+    case status
+    case close
+}
+
+public struct IPCRequest: Codable, Sendable, Equatable {
+    public var command: IPCCommand
+    public var target: GlanceTarget?
+    public var review: ReviewRequest?
+    public var sentAtEpochMs: Double?
+
+    public init(
+        command: IPCCommand,
+        target: GlanceTarget? = nil,
+        review: ReviewRequest? = nil,
+        sentAtEpochMs: Double? = nil
+    ) {
+        self.command = command
+        self.target = target
+        self.review = review
+        self.sentAtEpochMs = sentAtEpochMs
+    }
+}
+
+public struct IPCResponse: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var message: String?
+    public var latencyMs: Double?
+    public var recentTargets: [String]?
+    public var reviewResult: ReviewResult?
+    public var inboxItems: [InboxItem]?
+
+    public init(
+        ok: Bool,
+        message: String? = nil,
+        latencyMs: Double? = nil,
+        recentTargets: [String]? = nil,
+        reviewResult: ReviewResult? = nil,
+        inboxItems: [InboxItem]? = nil
+    ) {
+        self.ok = ok
+        self.message = message
+        self.latencyMs = latencyMs
+        self.recentTargets = recentTargets
+        self.reviewResult = reviewResult
+        self.inboxItems = inboxItems
+    }
+}
+
+public struct ExtractedCandidate: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(resolvedPath):\(line ?? 0):\(column ?? 0)" }
+    public var rawPath: String
+    public var resolvedPath: String
+    public var line: Int?
+    public var column: Int?
+    public var sourceHint: String
+    public var score: Int
+
+    public init(
+        rawPath: String,
+        resolvedPath: String,
+        line: Int? = nil,
+        column: Int? = nil,
+        sourceHint: String = "screen",
+        score: Int = 0
+    ) {
+        self.rawPath = rawPath
+        self.resolvedPath = resolvedPath
+        self.line = line
+        self.column = column
+        self.sourceHint = sourceHint
+        self.score = score
+    }
+}
+
+public enum TransportKind: String, Codable, Sendable, Equatable {
+    case local
+    case sshControlMaster
+    case rexTransport
+}
+
+public enum ContentKind: Codable, Sendable, Equatable {
+    case code(language: String?)
+    case image(mimeType: String)
+    case json
+    case markdown
+    case binaryUnsupported(sizeBytes: Int)
+    case binaryTooLarge(sizeBytes: Int, limitBytes: Int)
+}
+
+public enum DiffLineKind: String, Codable, Sendable, Equatable {
+    case context
+    case addition
+    case deletion
+}
+
+public struct DiffLine: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(kind.rawValue):\(oldLineNumber ?? -1):\(newLineNumber ?? -1):\(text.hashValue)" }
+    public var kind: DiffLineKind
+    public var oldLineNumber: Int?
+    public var newLineNumber: Int?
+    public var text: String
+
+    public init(kind: DiffLineKind, oldLineNumber: Int?, newLineNumber: Int?, text: String) {
+        self.kind = kind
+        self.oldLineNumber = oldLineNumber
+        self.newLineNumber = newLineNumber
+        self.text = text
+    }
+}
+
+public struct DiffHunk: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(oldStart),\(oldCount)-\(newStart),\(newCount)" }
+    public var oldStart: Int
+    public var oldCount: Int
+    public var newStart: Int
+    public var newCount: Int
+    public var headerContext: String?
+    public var lines: [DiffLine]
+
+    public init(
+        oldStart: Int,
+        oldCount: Int,
+        newStart: Int,
+        newCount: Int,
+        headerContext: String? = nil,
+        lines: [DiffLine]
+    ) {
+        self.oldStart = oldStart
+        self.oldCount = oldCount
+        self.newStart = newStart
+        self.newCount = newCount
+        self.headerContext = headerContext
+        self.lines = lines
+    }
+}
+
+public struct LoadedDocument: Sendable, Equatable {
+    public var target: GlanceTarget
+    public var displayPath: String
+    public var resolvedPath: String
+    public var repoRoot: String?
+    public var kind: ContentKind
+    public var textContent: String?
+    public var binaryData: Data?
+    public var beforeDisplayPath: String?
+    public var beforeBinaryData: Data?
+    public var callouts: [AgentCallout]
+    public var diffRaw: String?
+    public var diffHunks: [DiffHunk]
+    public var candidates: [ExtractedCandidate]
+    public var transportUsed: TransportKind
+    public var fetchDurationMs: Double
+
+    public init(
+        target: GlanceTarget,
+        displayPath: String,
+        resolvedPath: String,
+        repoRoot: String? = nil,
+        kind: ContentKind,
+        textContent: String? = nil,
+        binaryData: Data? = nil,
+        beforeDisplayPath: String? = nil,
+        beforeBinaryData: Data? = nil,
+        callouts: [AgentCallout] = [],
+        diffRaw: String? = nil,
+        diffHunks: [DiffHunk] = [],
+        candidates: [ExtractedCandidate] = [],
+        transportUsed: TransportKind,
+        fetchDurationMs: Double = 0
+    ) {
+        self.target = target
+        self.displayPath = displayPath
+        self.resolvedPath = resolvedPath
+        self.repoRoot = repoRoot
+        self.kind = kind
+        self.textContent = textContent
+        self.binaryData = binaryData
+        self.beforeDisplayPath = beforeDisplayPath
+        self.beforeBinaryData = beforeBinaryData
+        self.callouts = callouts
+        self.diffRaw = diffRaw
+        self.diffHunks = diffHunks
+        self.candidates = candidates
+        self.transportUsed = transportUsed
+        self.fetchDurationMs = fetchDurationMs
+    }
+}
+
+public enum SteeringAnchor: Codable, Sendable, Equatable {
+    case lines(start: Int, end: Int, symbol: String?)
+    case imagePin(x: Int, y: Int)
+    case imageBox(x: Int, y: Int, width: Int, height: Int)
+    case jsonPath(String)
+    case file
+}
+
+public struct SteeringNote: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var path: String
+    public var anchor: SteeringAnchor
+    public var note: String
+    public var cropPath: String?
+
+    public init(id: UUID = UUID(), path: String, anchor: SteeringAnchor, note: String, cropPath: String? = nil) {
+        self.id = id
+        self.path = path
+        self.anchor = anchor
+        self.note = note
+        self.cropPath = cropPath
+    }
+}
+
+public enum InjectionChannel: String, Codable, Sendable, Equatable {
+    case rexSend
+    case clipboard
+}
+
+public struct InjectionResult: Codable, Sendable, Equatable {
+    public var channel: InjectionChannel
+    public var payload: String
+    public var bytesSent: Int
+
+    public init(channel: InjectionChannel, payload: String, bytesSent: Int) {
+        self.channel = channel
+        self.payload = payload
+        self.bytesSent = bytesSent
+    }
+}
+
+public protocol EmptyPaneError: Error {
+    var isEmptyPane: Bool { get }
+}
+
+public protocol RemoteSource: Sendable {
+    var kind: TransportKind { get }
+    func canHandle(target: GlanceTarget) -> Bool
+    func fetch(target: GlanceTarget) async throws -> LoadedDocument
+}
+
+public protocol SteeringInjectorProtocol: Sendable {
+    func inject(notes: [SteeringNote], target: GlanceTarget, autoEnter: Bool) async throws -> InjectionResult
+}
+
+@MainActor
+public protocol HUDPresenting: AnyObject {
+    var isVisible: Bool { get }
+    func showLoading(message: String, anchorFrame: CGRect?)
+    func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
+    func showError(_ message: String, anchorFrame: CGRect?)
+    func present(
+        document: LoadedDocument,
+        anchorFrame: CGRect?,
+        onSelectCandidate: @escaping @Sendable (ExtractedCandidate) -> Void,
+        onSubmitNotes: @escaping @Sendable ([SteeringNote], Bool) -> Void,
+        onDismiss: @escaping @Sendable () -> Void
+    )
+    func presentReview(
+        document: LoadedDocument,
+        review: ReviewContext,
+        anchorFrame: CGRect?,
+        onSelectCandidate: @escaping @Sendable (ExtractedCandidate) -> Void,
+        onCompleteReview: @escaping @Sendable (ReviewDecision, [SteeringNote]) -> Void
+    )
+    func dismiss()
+}
+
+public extension HUDPresenting {
+    func showEmpty(title: String, detail: String, anchorFrame: CGRect?) {
+        showError("\(title)\n\(detail)", anchorFrame: anchorFrame)
+    }
+
+    func presentReview(
+        document: LoadedDocument,
+        review: ReviewContext,
+        anchorFrame: CGRect?,
+        onSelectCandidate: @escaping @Sendable (ExtractedCandidate) -> Void,
+        onCompleteReview: @escaping @Sendable (ReviewDecision, [SteeringNote]) -> Void
+    ) {
+        present(
+            document: document,
+            anchorFrame: anchorFrame,
+            onSelectCandidate: onSelectCandidate,
+            onSubmitNotes: { notes, _ in
+                onCompleteReview(notes.isEmpty ? .approved : .changesRequested, notes)
+            },
+            onDismiss: {
+                onCompleteReview(.dismissed, [])
+            }
+        )
+    }
+}

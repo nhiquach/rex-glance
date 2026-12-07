@@ -1,0 +1,338 @@
+import Foundation
+import GlanceCore
+
+public struct SSHControlMasterAdapter: RemoteSource {
+    public let kind: TransportKind = .sshControlMaster
+    private let executable: String
+
+    public init() {
+        self.init(executable: "/usr/bin/ssh")
+    }
+
+    package init(executable: String) {
+        self.executable = executable
+    }
+
+    public func canHandle(target: GlanceTarget) -> Bool {
+        !LocalAdapter().canHandle(target: target) && target.server.flatMap(Self.destination) != nil
+    }
+
+    public func fetch(target: GlanceTarget) async throws -> LoadedDocument {
+        guard canHandle(target: target), let destination = target.server.flatMap(Self.destination) else {
+            throw TransportError.unsupportedServer(target.server)
+        }
+        let started = DispatchTime.now()
+        try FileManager.default.createDirectory(at: GlanceConstants.cacheDirectory, withIntermediateDirectories: true)
+
+        if let path = target.path, !path.isEmpty {
+            let selected = try await FileTarget.resolve(target)
+            return try await fetchResolved(selected, destination: destination, started: started)
+        }
+
+        let context = try await RexScreen.context(for: target)
+        let validCandidates = try await resolveRemoteCandidates(
+            context.candidates,
+            pwd: context.pwd,
+            destination: destination
+        )
+        guard let first = validCandidates.first else { throw TransportError.missingPath }
+
+        let capped = Array(validCandidates.prefix(12))
+        var nextTarget = target
+        nextTarget.pwd = context.pwd
+        nextTarget.path = first.rawPath
+        nextTarget.line = target.line ?? first.line
+        nextTarget.column = target.column ?? first.column
+        let selected = FileTarget(
+            target: nextTarget,
+            displayPath: first.rawPath,
+            path: first.resolvedPath,
+            candidates: capped
+        )
+        return try await fetchResolved(selected, destination: destination, started: started)
+    }
+
+    private func resolveRemoteCandidates(
+        _ candidates: [ExtractedCandidate],
+        pwd: String?,
+        destination: (host: String, port: Int?)
+    ) async throws -> [ExtractedCandidate] {
+        let probed = Array(candidates.prefix(30))
+        let marker = "GLANCE-PROBE-\(UUID().uuidString)"
+        let probeScript = Self.candidateProbeScript(candidates: probed, pwd: pwd, marker: marker)
+        let result = try await runSSH(script: probeScript, destination: destination)
+        return Self.parseCandidateProbeOutput(result.stdout, probed: probed, marker: marker)
+    }
+
+    static func parseCandidateProbeOutput(
+        _ output: Data,
+        probed: [ExtractedCandidate],
+        marker: String
+    ) -> [ExtractedCandidate] {
+        let delimiter = Data(marker.utf8)
+        let sections: [Data]
+        if let firstBoundary = output.range(of: delimiter) {
+            let head = Data(output[..<firstBoundary.lowerBound])
+            let tail = output[firstBoundary.upperBound...]
+            if let secondBoundary = tail.range(of: delimiter) {
+                let rootData = Data(tail[..<secondBoundary.lowerBound])
+                let statusData = Data(tail[secondBoundary.upperBound...])
+                sections = [head, rootData, statusData]
+            } else {
+                sections = [head]
+            }
+        } else {
+            sections = [output]
+        }
+
+        // Parse NUL-delimited EXIST records: "EXIST\0<index>\0<canonicalPath>\0"
+        var existingByIndex: [Int: String] = [:]
+        let tokens = sections[0].split(separator: 0, omittingEmptySubsequences: false)
+        var i = 0
+        while i + 2 < tokens.count {
+            let tag = String(decoding: tokens[i], as: UTF8.self)
+            if tag == "EXIST",
+               let idx = Int(String(decoding: tokens[i + 1], as: UTF8.self)) {
+                let path = String(decoding: tokens[i + 2], as: UTF8.self)
+                if !path.isEmpty { existingByIndex[idx] = path }
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+
+        var lineHintsByBasename: [String: (line: Int, column: Int?)] = [:]
+        var existing: [ExtractedCandidate] = []
+        var seen: Set<String> = []
+        for (index, candidate) in probed.enumerated() {
+            if let canonical = existingByIndex[index] {
+                if seen.insert(canonical).inserted {
+                    var normalized = candidate
+                    normalized.resolvedPath = canonical
+                    existing.append(normalized)
+                }
+            } else if let line = candidate.line {
+                let base = (candidate.rawPath as NSString).lastPathComponent
+                if !base.isEmpty, lineHintsByBasename[base] == nil {
+                    lineHintsByBasename[base] = (line, candidate.column)
+                }
+            }
+        }
+
+        for index in existing.indices where existing[index].line == nil {
+            let base = (existing[index].resolvedPath as NSString).lastPathComponent
+            if let hint = lineHintsByBasename[base] {
+                existing[index].line = hint.line
+                existing[index].column = hint.column
+            }
+        }
+
+        if !existing.isEmpty { return existing }
+
+        guard sections.count == 3 else { return [] }
+        let root = String(decoding: sections[1], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !root.isEmpty else { return [] }
+        let rootPrefix = root.hasSuffix("/") ? root : root + "/"
+        var gitCandidates: [ExtractedCandidate] = []
+        var seenGit: Set<String> = []
+        for rel in FileTarget.parseGitPorcelainZ(sections[2]) {
+            let canonical = rootPrefix + rel
+            if seenGit.insert(canonical).inserted {
+                gitCandidates.append(ExtractedCandidate(
+                    rawPath: rel, resolvedPath: canonical, sourceHint: "git status", score: 50
+                ))
+            }
+        }
+        return gitCandidates
+    }
+
+    static let connectionOptions = [
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=10m",
+        "-o", "ControlPath=\(GlanceConstants.sshControlPathTemplate)",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5"
+    ]
+
+    private func runSSH(script: String, destination: (host: String, port: Int?)) async throws -> ProcessResult {
+        var arguments = Self.connectionOptions + ["-T"]
+        if let port = destination.port { arguments += ["-p", String(port)] }
+        arguments += ["--", destination.host, script]
+        return try await ProcessRunner.checked(executable, arguments: arguments)
+    }
+
+    private func fetchResolved(
+        _ selected: FileTarget,
+        destination: (host: String, port: Int?),
+        started: DispatchTime
+    ) async throws -> LoadedDocument {
+        let limit = selected.binaryLimit
+        let marker = "GLANCE-\(UUID().uuidString)-FRAME"
+        let script = Self.script(path: selected.path, marker: marker, maxBytes: limit)
+        let result = try await runSSH(script: script, destination: destination)
+        let frame = try Self.decode(result.stdout, marker: marker, maxBytes: limit)
+        return selected.document(
+            resolvedPath: frame.path, repoRoot: frame.root, diff: frame.diff,
+            size: frame.size, data: frame.data, maxBinaryBytes: limit, transport: kind, started: started
+        )
+    }
+
+    public static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func destination(_ server: String) -> (host: String, port: Int?)? {
+        if server.hasPrefix("ssh://") {
+            guard let url = URLComponents(string: server), let host = url.host, !host.isEmpty,
+                  url.password == nil, url.query == nil, url.fragment == nil,
+                  url.path.isEmpty || url.path == "/" else { return nil }
+            return (url.user.map { "\($0)@\(host)" } ?? host, url.port)
+        }
+        guard !server.isEmpty, !server.hasPrefix("-"), !server.contains("/"),
+              !server.contains(where: { $0.isWhitespace || $0.isNewline }),
+              !server.utf8.contains(0) else { return nil }
+        return (server, nil)
+    }
+
+    private static func remotePathExpression(_ path: String) -> String {
+        if path.hasPrefix("/") {
+            return shellQuote(path)
+        }
+        let relative = path.hasPrefix("~/") ? String(path.dropFirst(2)) : path
+        return "\"$HOME\"/" + shellQuote(relative)
+    }
+
+    public static func candidateProbeScript(
+        candidates: [ExtractedCandidate],
+        pwd: String?,
+        marker: String = "GLANCE-PROBE-SECTION"
+    ) -> String {
+        var lines: [String] = [
+            "found=0",
+            "check_file() {",
+            "  idx=$1; p=$2",
+            "  dir=${p%/*}; [ -n \"$dir\" ] || dir=/",
+            "  name=${p##*/}",
+            "  if [ -d \"$dir\" ]; then",
+            "    real_dir=$(cd -P \"$dir\" 2>/dev/null && pwd -P) || return",
+            "    full=\"${real_dir%/}/$name\"",
+            "    if [ -f \"$full\" ] && [ -r \"$full\" ]; then",
+            "      printf 'EXIST\\0%s\\0%s\\0' \"$idx\" \"$full\"",
+            "      found=1",
+            "    fi",
+            "  fi",
+            "}"
+        ]
+        for (index, candidate) in candidates.enumerated() {
+            lines.append("check_file \(index) \(remotePathExpression(candidate.resolvedPath))")
+        }
+        if let pwd, !pwd.isEmpty {
+            let resolvedPwd = PathExtractor.resolve(pwd)
+            lines.append("if [ \"$found\" -eq 0 ]; then")
+            lines.append("  wd=\(remotePathExpression(resolvedPwd))")
+            lines.append("  root=$(git -C \"$wd\" rev-parse --show-toplevel 2>/dev/null) || root=")
+            lines.append("  if [ -n \"$root\" ]; then")
+            lines.append("    printf '%s%s%s' \(shellQuote(marker)) \"$root\" \(shellQuote(marker))")
+            lines.append("    git -C \"$root\" status --porcelain=v1 -z --untracked-files=all 2>/dev/null")
+            lines.append("  fi")
+            lines.append("fi")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func script(path: String, marker: String, maxBytes: Int) -> String {
+        let remotePath = remotePathExpression(path)
+        let checkOversized = FileTarget.isImage(path: path) ? "oversized=1" : """
+        bad_bytes=$(head -c \(FileTarget.binaryProbeBytes) "$file" | LC_ALL=C tr -cd '\\000\\376\\377' | wc -c)
+        if [ "$bad_bytes" -gt 0 ]; then oversized=1; fi
+        """
+        return """
+        path=\(remotePath)
+        separator=\(shellQuote(marker))
+        directory=${path%/*}
+        [ -n "$directory" ] || directory=/
+        name=${path##*/}
+        if [ -d "$directory" ]; then
+            cd -P "$directory" || exit 1
+            file=./$name
+            canonical="${PWD%/}/$name"
+            root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+        else
+            file=$path
+            canonical=$path
+            probe=$directory
+            while [ -n "$probe" ] && [ "$probe" != "/" ] && [ ! -d "$probe" ]; do
+                probe=${probe%/*}
+            done
+            root=$(git -C "${probe:-/}" rev-parse --show-toplevel 2>/dev/null) || root=
+        fi
+        if [ -f "$file" ] && [ -r "$file" ]; then
+            size=$(wc -c < "$file") || exit 1
+            oversized=0
+            if [ "$size" -gt \(maxBytes) ]; then
+                \(checkOversized)
+            fi
+            printf '%s%s%s%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$size"
+            printf '%s%s%s' "$separator" "$oversized" "$separator"
+            if [ "$oversized" -eq 0 ] && [ -n "$root" ]; then
+                diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$file" 2>/dev/null)
+                if [ -z "$diff_out" ]; then
+                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 --cached -- "$file" 2>/dev/null)
+                fi
+                if [ -z "$diff_out" ]; then
+                    diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 -- "$file" 2>/dev/null)
+                fi
+                printf '%s' "$diff_out"
+            fi
+            printf '%s' "$separator"
+            if [ "$oversized" -eq 0 ]; then cat "$file"; fi
+        elif [ -n "$root" ]; then
+            rel=$canonical
+            case "$canonical" in "$root"/*) rel=${canonical#"$root"/} ;; esac
+            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$rel" 2>/dev/null)
+            [ -n "$diff_out" ] || { printf 'Cannot read %s\\n' "$path" >&2; exit 1; }
+            printf '%s%s%s%s%s0%s0%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$separator" "$separator" "$diff_out" "$separator"
+        else
+            printf 'Cannot read %s\\n' "$path" >&2
+            exit 1
+        fi
+        """
+    }
+
+    private struct Frame {
+        var path: String
+        var root: String?
+        var size: Int
+        var diff: String
+        var data: Data?
+    }
+
+    private static func decode(_ output: Data, marker: String, maxBytes: Int) throws -> Frame {
+        let delimiter = Data(marker.utf8)
+        guard output.starts(with: delimiter) else { throw TransportError.invalidRemoteResponse }
+        var remaining = output.dropFirst(delimiter.count)
+
+        func field() throws -> String {
+            guard let boundary = remaining.range(of: delimiter) else {
+                throw TransportError.invalidRemoteResponse
+            }
+            let value = String(decoding: remaining[..<boundary.lowerBound], as: UTF8.self)
+            remaining = remaining[boundary.upperBound...]
+            return value
+        }
+
+        let path = try field()
+        let root = try field()
+        guard let size = Int(try field().trimmingCharacters(in: .whitespacesAndNewlines)), size >= 0 else {
+            throw TransportError.invalidRemoteResponse
+        }
+        let oversized = try field()
+        guard oversized == "0" || (oversized == "1" && size > maxBytes) else {
+            throw TransportError.invalidRemoteResponse
+        }
+        let diff = try field()
+        let tooLarge = oversized == "1"
+        guard remaining.count == (tooLarge ? 0 : size) else { throw TransportError.invalidRemoteResponse }
+        return Frame(path: path, root: root.isEmpty ? nil : root, size: size, diff: diff, data: tooLarge ? nil : Data(remaining))
+    }
+}

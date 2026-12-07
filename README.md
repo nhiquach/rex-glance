@@ -1,0 +1,221 @@
+# Rex Glance
+
+**An ephemeral, sub-50ms native macOS floating HUD and agent-native visual review primitive for Rex — inspect diffs, files, and before/after screenshots, triage fleets of waiting coding agents, and steer them in seconds without leaving your terminal.**
+
+Built with AppKit + SwiftUI (`NSPanel` / `NSVisualEffectView`), `SwiftTreeSitter`, and a resident menu-bar daemon talking over a local Unix socket (`~/Library/Caches/RexGlance/hud.sock`).
+
+---
+
+## Why Rex Glance?
+
+When coding agents edit files or generate screenshots in local or remote Linux devboxes, switching to a heavy IDE just to read a 40-line diff or point at a misaligned button breaks your flow.
+
+Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding agent asks for human review:
+
+- **Sub-50ms floating inspection:** Automatically extracts touched file paths from the focused Rex pane and opens a translucent HUD centered over your Rex window without stealing app activation.
+- **Rich native viewers:** Tree-sitter syntax-highlighted diffs & files (Swift, TypeScript, Go, Rust, JSON, Bash) with collapsible unchanged hunks, rendered Markdown preview, interactive JSON tree, and zoomable image preview.
+- **Blocking agent review gates:** Agents can summon `glance review ... --wait --json`, attach inline `--callout` highlights on risky lines, compare `--compare before.png after.png` screenshots with a swipe slider, and receive structured JSON approval or change requests.
+- **Visual grounding crops:** Drop a pin or bounding box on an image and Rex Glance renders a zoomed annotated PNG crop (and uploads it to remote Rex hosts automatically) alongside `(x, y, w, h)` coordinates for multimodal agents.
+- **Multi-agent Review Inbox:** Watches live Rex events and OSC 7501 `program_status` (`blocked` / `needs_input`) plus pending review gates, showing a menu-bar count badge you can triage sequentially with **`Ctrl+Cmd+G`**.
+- **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview`, `glance_request_review`, `glance_inbox_list`).
+- **Local & remote ready:** Works across local folders, multiplexed SSH (`ControlMaster`) over Tailscale/SSH, and Rex Remote Control (`rex -S` / `rex open`).
+
+---
+
+## Requirements
+
+- **macOS 15.0+** (Apple Silicon `arm64`)
+- **[Rex](https://rex.dev) 1.0.1+** for keybindings, pane capture, live inbox events, and steering injection (standalone `glance open <path>` also works with clipboard fallback)
+- **Swift 6.0+** (only needed if building from source; no Xcode.app required — Command Line Tools suffice)
+
+---
+
+## Quick Install (Pilot / Beta)
+
+> **Note on macOS Gatekeeper (Pilot / Beta Builds):**
+> Early `v0.2.0-beta` releases are **ad-hoc signed** (not yet notarized with an Apple Developer ID).
+> - `install.sh` verifies the SHA-256 checksum and clears the download quarantine attribute automatically.
+> - If you download a `.zip` or `.dmg` manually from GitHub Releases, run:
+>   ```bash
+>   xattr -dr com.apple.quarantine "/Applications/Rex Glance.app"
+>   ```
+>   before launching, or build from source locally (zero Gatekeeper prompts).
+
+### Option 1: One-Line Installer (Recommended)
+
+Installs `/Applications/Rex Glance.app`, symlinks `~/.local/bin/glance`, installs `~/.config/rex/glance.lua`, and launches the menu-bar daemon:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nhiquach/rex-glance/main/install.sh | bash -s -- --setup-rex
+```
+
+*(You can also pass `--from-source` to clone and build locally with SwiftPM.)*
+
+### Option 2: Homebrew Cask
+
+```bash
+brew install --cask --no-quarantine nhiquach/tap/rex-glance
+```
+
+### Option 3: Build from Source
+
+```bash
+git clone https://github.com/nhiquach/rex-glance.git
+cd rex-glance
+./scripts/package-app.sh --install-cli
+open "dist/Rex Glance.app"
+```
+
+Ensure `~/.local/bin` is on your `PATH`.
+
+---
+
+## Rex Plugin & Agent Setup
+
+If you ran `install.sh --setup-rex`, `~/.config/rex/glance.lua` is already installed. Otherwise copy it manually:
+
+```bash
+mkdir -p ~/.config/rex
+cp rex-plugin/glance.lua ~/.config/rex/glance.lua
+```
+
+Add this to `~/.config/rex/init.lua`:
+
+```lua
+local glance = require("glance")
+glance.setup({
+  key = "cmd+g",
+  diff_key = "shift+cmd+g",
+  inbox_key = "ctrl+cmd+g",
+})
+```
+
+Reload Rex configuration:
+
+```bash
+rex config reload
+```
+
+### Optional: Make Coding Agents Auto-Discover Rex Glance
+
+```bash
+# Install the agent skill (~/.gemini/config/skills/rex-glance/SKILL.md)
+glance skill setup
+
+# Or inspect the skill text to paste into any agent prompt / CLAUDE.md / AGENTS.md
+glance skill show
+```
+
+To connect an MCP-capable client (Claude Code, Codex, Antigravity, etc.), configure it to launch **`glance mcp`** over stdio. It exposes:
+- `glance_show_preview`
+- `glance_request_review`
+- `glance_inbox_list`
+
+See [rex-plugin/README.md](rex-plugin/README.md) for advanced Lua options (`glance_bin`, `rex_bin`, custom keys, or standalone remote Rex server setup).
+
+---
+
+## CLI & Agent Workflows
+
+```bash
+# Inspect files detected in the focused Rex pane
+glance open
+
+# Open a specific file at a line/column (or force diff mode)
+glance open Sources/GlanceCore/Contracts.swift:42 --mode diff
+
+# Open a filename that literally ends with :number
+glance open --literal-path 'fixture:12'
+
+# Blocking human-in-the-loop review gate with inline agent callouts
+glance review src/store.ts:56-70 tests/store.test.ts \
+  --callout 'src/store.ts:58-64:warn:Atomic rename fallback on cross-device links' \
+  --question "Approve atomic write refactor?" \
+  --actions approve,request-changes \
+  --wait --json
+
+# Before/after visual screenshot comparison (side-by-side or swipe slider)
+glance open --compare before.png after.png
+glance review --compare before.png after.png \
+  --question "Does modal spacing look aligned?" --wait --json
+
+# Multi-agent Review Inbox
+glance inbox --json
+glance inbox next
+
+# Daemon health & control
+glance status
+glance ping
+glance close
+```
+
+---
+
+## Keyboard Shortcuts
+
+### Inside Rex
+| Shortcut | Action |
+| --- | --- |
+| `Cmd+G` | Summon Rex Glance for the focused pane (auto mode) |
+| `Shift+Cmd+G` | Summon Rex Glance in diff mode |
+| `Ctrl+Cmd+G` | Open the next waiting item in the Multi-Agent Review Inbox |
+
+### Inside the HUD
+| Shortcut | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move line cursor |
+| `V` | Toggle visual line-range selection |
+| `n` / `p` | Jump to next / previous diff hunk (in diff view) |
+| `d` | Toggle Diff / Raw File view |
+| `Space` | Expand / collapse folded unchanged code block |
+| `p` | Toggle Markdown preview or JSON tree (outside diff view) |
+| `1`–`9`, `Tab` / `Shift+Tab`, `Cmd+]` / `Cmd+[` | Switch between detected candidate files |
+| `+` / `=` / `-` / `0` | Zoom image in / out / reset (click to pin, drag to draw box) |
+| `Enter` or `c` | Open inline steering note composer for current selection or file |
+| `Enter` *(in composer)* | Queue note and keep browsing |
+| `Cmd+Return` | Submit all queued notes to the Rex pane (or **Request Changes** in a review gate) |
+| `Cmd+Shift+A` | **Approve** in an agent review gate |
+| `Esc` | Cancel draft → clear selection → dismiss HUD |
+
+---
+
+## Remote Servers (SSH, Tailscale & Rex Remote Control)
+
+Rex Glance runs natively on your Mac and fetches files, diffs, and screenshots from remote Linux or macOS devboxes with ~100–150 ms round-trips using multiplexed SSH (`ControlMaster`) with automatic fallback to `rex cp` / `rex block call`.
+
+Read the full setup and troubleshooting guide in **[docs/REMOTE-SETUP.md](docs/REMOTE-SETUP.md)**.
+
+---
+
+## Permissions & Privacy
+
+- **Local-only:** Rex Glance has no telemetry, cloud backend, or third-party servers. Remote fetches and visual crop uploads run exclusively over your existing SSH / Tailscale / Rex connections.
+- **Accessibility permission (optional):** Granting Accessibility access to `Rex Glance.app` (*System Settings → Privacy & Security → Accessibility*) lets the HUD center directly over your active Rex window across multi-monitor setups. Without it, the HUD centers cleanly on the active screen.
+
+---
+
+## Architecture & Development
+
+- `Sources/GlanceCore` — Shared contracts, `glance://` URL codec, smart path extractor, unified diff parser, steering note formatter, visual grounding crop renderer, Unix socket IPC (`~/Library/Caches/RexGlance/hud.sock`).
+- `Sources/RemoteTransport` — `LocalAdapter`, `SSHControlMasterAdapter`, `RexTransportAdapter`, `SteeringInjector`, `RexInboxWatcher`, and remote `CropUploader`.
+- `Sources/HUDUI` — `.nonactivatingPanel` floating AppKit `NSPanel`, `SwiftTreeSitter` syntax highlighting, diff folding, agent callouts, before/after image comparison, Vim/mouse selection, inline steering composer, image pin/box annotator, JSON tree, and Markdown preview.
+- `Sources/AppCore` — Coordinator, Review Inbox, CLI parser & client, `GlanceSkill`, `GlanceMCPServer`, and Accessibility window positioner.
+- `Sources/RexGlanceApp` — Resident `LSUIElement` menu-bar daemon.
+- `Sources/glance` — Thin CLI client.
+- `rex-plugin/glance.lua` — Rex 1.0.1 Lua plugin.
+- `scripts/` — Pure SwiftPM `.app` packager (`package-app.sh`) and release archive builder (`release.sh`).
+
+### Build & Test
+
+```bash
+swift run GlanceTests
+./scripts/package-app.sh --install-cli
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development details and [CHANGELOG.md](CHANGELOG.md) for release history.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

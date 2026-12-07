@@ -1,0 +1,255 @@
+import CoreFoundation
+import Foundation
+import GlanceCore
+
+public struct GlanceMCPServer: Sendable {
+    public typealias Transport = @Sendable (IPCRequest) throws -> IPCResponse
+    private let transport: Transport
+
+    public init(transport: Transport? = nil) {
+        self.transport = transport ?? { try GlanceCLI.send($0, launch: $0.command != .inbox).0 }
+    }
+
+    public func run() {
+        let workers = DispatchGroup()
+        let output = DispatchQueue(label: "glance.mcp.stdout")
+        while let line = readLine() {
+            DispatchQueue.global().async(group: workers) {
+                guard let response = response(to: line) else { return }
+                output.sync { FileHandle.standardOutput.write(Data((response + "\n").utf8)) }
+            }
+        }
+        workers.wait()
+    }
+
+    public func response(to line: String) -> String? {
+        let response: Any
+        do {
+            let message = try JSONSerialization.jsonObject(with: Data(line.utf8), options: .fragmentsAllowed)
+            if let batch = message as? [Any], !batch.isEmpty {
+                let replies = batch.compactMap(handle)
+                guard !replies.isEmpty else { return nil }
+                response = replies
+            } else {
+                guard let reply = handle(message) else { return nil }
+                response = reply
+            }
+        } catch {
+            response = Self.error(.init(code: -32700, message: "Parse error"), id: NSNull())
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func handle(_ message: Any) -> [String: Any]? {
+        guard let request = message as? [String: Any], request["jsonrpc"] as? String == "2.0",
+              let method = request["method"] as? String else {
+            return Self.error(.init(code: -32600, message: "Invalid Request"), id: NSNull())
+        }
+        // Notifications have no ID and never produce a response.
+        guard let id = request["id"] else { return nil }
+        let numericID = (id as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() } ?? false
+        guard id is String || numericID else {
+            return Self.error(.init(code: -32600, message: "Invalid Request ID"), id: NSNull())
+        }
+        do {
+            let params = try Self.object(request["params"])
+            let result: [String: Any]
+            switch method {
+            case "initialize":
+                result = [
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": ["tools": [String: Any]()],
+                    "serverInfo": ["name": "rex-glance", "version": "1.0.0"],
+                ]
+            case "ping":
+                result = [:]
+            case "tools/list":
+                result = ["tools": Tool.allCases.map(\.definition)]
+            case "tools/call":
+                result = try callTool(params)
+            default:
+                throw RPCError(code: -32601, message: "Method not found: \(method)")
+            }
+            return ["jsonrpc": "2.0", "id": id, "result": result]
+        } catch let error as RPCError {
+            return Self.error(error, id: id)
+        } catch {
+            return Self.error(.init(code: -32603, message: "Internal error"), id: id)
+        }
+    }
+
+    private func callTool(_ params: [String: Any]) throws -> [String: Any] {
+        guard let name = params["name"] as? String else { throw RPCError.invalid("A tool name is required.") }
+        guard let tool = Tool(rawValue: name) else { throw RPCError.invalid("Unknown tool: \(name)") }
+        let arguments = try Self.object(params["arguments"])
+        guard Set(arguments.keys).isSubset(of: Set(tool.properties.keys)) else {
+            throw RPCError.invalid("Unexpected arguments for \(name).")
+        }
+        guard !arguments.values.contains(where: { $0 is NSNull }) else {
+            throw RPCError.invalid("Omit optional arguments instead of passing null.")
+        }
+        let input: ToolInput
+        do {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            input = try decoder.decode(ToolInput.self, from: JSONSerialization.data(withJSONObject: arguments))
+        } catch {
+            throw RPCError.invalid("Invalid argument types or values for \(name).")
+        }
+        let request: IPCRequest
+        switch tool {
+        case .inbox:
+            request = IPCRequest(command: .inbox)
+        case .preview:
+            if let line = input.line, line <= 0 { throw RPCError.invalid("line must be positive.") }
+            if input.path == "" || input.compareBefore == "" || (input.compareBefore != nil && input.path == nil) {
+                throw RPCError.invalid("A comparison requires nonempty path and compare_before values.")
+            }
+            var target = input.targetWithEnvironmentDefaults
+            target.line = input.line
+            target.mode = input.mode ?? .auto
+            target = CLIArguments.makeTarget(target, path: input.path, before: input.compareBefore)
+            request = IPCRequest(command: .open, target: target)
+        case .review:
+            guard let paths = input.paths, !paths.isEmpty, paths.allSatisfy({ !$0.isEmpty }) else {
+                throw RPCError.invalid("paths must contain at least one nonempty path.")
+            }
+            if let before = input.compareBefore, before.isEmpty || paths.count != 1 {
+                throw RPCError.invalid("compare_before requires exactly one after path and a nonempty before path.")
+            }
+            if let timeout = input.timeoutSeconds, !ReviewTiming.isValid(timeout) {
+                throw RPCError.invalid("timeout_seconds must be a positive supported duration.")
+            }
+            let callouts: [AgentCallout]
+            do {
+                callouts = try (input.callouts ?? []).map(CLIArguments.parseCallout)
+            } catch {
+                throw RPCError.invalid(error.localizedDescription)
+            }
+            let actions = input.actions ?? [.approve, .requestChanges]
+            guard !actions.isEmpty else { throw RPCError.invalid("actions must contain at least one review action.") }
+            let target = input.targetWithEnvironmentDefaults
+            let targets = paths.map { CLIArguments.makeTarget(target, path: $0, before: input.compareBefore, callouts: callouts) }
+            let review = ReviewRequest(
+                targets: targets, question: input.question, actions: actions, wait: input.wait ?? true,
+                timeoutSeconds: input.timeoutSeconds
+            )
+            request = IPCRequest(command: .review, review: review)
+        }
+        do {
+            let response = try transport(request)
+            if !response.ok { return Self.content(response.message ?? "Rex Glance request failed.", isError: true) }
+            switch tool {
+            case .review:
+                if let result = response.reviewResult { return try Self.jsonContent(result) }
+                if request.review?.wait == true {
+                    return Self.content("Rex Glance did not return a review decision.", isError: true)
+                }
+                return try Self.jsonContent(response)
+            case .preview:
+                return Self.content(response.message ?? "HUD summoned")
+            case .inbox:
+                return try Self.jsonContent(response.inboxItems ?? [])
+            }
+        } catch {
+            return Self.content(error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func object(_ value: Any?) throws -> [String: Any] {
+        guard let value else { return [:] }
+        guard let object = value as? [String: Any] else { throw RPCError.invalid("Expected an object.") }
+        return object
+    }
+
+    private static func content(_ text: String, isError: Bool = false) -> [String: Any] {
+        ["content": [["type": "text", "text": text]], "isError": isError]
+    }
+
+    private static func jsonContent(_ value: some Encodable) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(value)
+        return content(String(decoding: data, as: UTF8.self))
+    }
+
+    private static func error(_ error: RPCError, id: Any) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "error": ["code": error.code, "message": error.message]]
+    }
+
+    private struct RPCError: Error {
+        let code: Int
+        let message: String
+
+        static func invalid(_ message: String) -> Self { Self(code: -32602, message: message) }
+    }
+
+    private struct ToolInput: Decodable {
+        var paths: [String]?
+        var path: String?
+        var line: Int?
+        var mode: TargetMode?
+        var question: String?
+        var actions: [ReviewAction]?
+        var callouts: [String]?
+        var compareBefore: String?
+        var server: String?
+        var block: String?
+        var session: String?
+        var wait: Bool?
+        var timeoutSeconds: Double?
+
+        var targetWithEnvironmentDefaults: GlanceTarget {
+            var environment = ProcessInfo.processInfo.environment
+            environment["PWD"] = environment["PWD"] ?? FileManager.default.currentDirectoryPath
+            return CLIArguments.withEnvironmentDefaults(
+                GlanceTarget(server: server, blockID: block, sessionID: session), environment: environment
+            )
+        }
+    }
+
+    private enum Tool: String, CaseIterable {
+        case review = "glance_request_review"
+        case preview = "glance_show_preview"
+        case inbox = "glance_inbox_list"
+
+        var properties: [String: [String: Any]] {
+            let string = ["type": "string"]
+            let strings: [String: Any] = ["type": "array", "items": string]
+            var properties: [String: [String: Any]] = [
+                "server": string, "block": string, "session": string, "compare_before": string,
+            ]
+            switch self {
+            case .review:
+                properties["paths"] = ["type": "array", "items": string, "minItems": 1]
+                properties["question"] = string
+                properties["actions"] = [
+                    "type": "array", "items": ["type": "string", "enum": ["approve", "request-changes"]], "minItems": 1,
+                ]
+                properties["callouts"] = strings
+                properties["wait"] = ["type": "boolean", "default": true]
+                properties["timeout_seconds"] = ["type": "number", "exclusiveMinimum": 0]
+            case .preview:
+                properties["path"] = string
+                properties["line"] = ["type": "integer", "minimum": 1]
+                properties["mode"] = ["type": "string", "enum": ["auto", "diff", "file", "asset"]]
+            case .inbox:
+                return [:]
+            }
+            return properties
+        }
+
+        var definition: [String: Any] {
+            let description: String
+            switch self {
+            case .review: description = "Request human review of files in Rex Glance."
+            case .preview: description = "Open a file or focused pane in the Rex Glance HUD."
+            case .inbox: description = "List waiting review and agent status items."
+            }
+            var schema: [String: Any] = ["type": "object", "properties": properties, "additionalProperties": false]
+            if self == .review { schema["required"] = ["paths"] }
+            return ["name": rawValue, "description": description, "inputSchema": schema]
+        }
+    }
+}

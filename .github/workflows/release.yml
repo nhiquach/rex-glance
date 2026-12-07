@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as GitHub prerelease"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            version="${{ inputs.version }}"
+            tag="v${version#v}"
+            prerelease="${{ inputs.prerelease }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            if [[ "$version" == *-* ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+          fi
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+          key: ${{ runner.os }}-${{ runner.arch }}-release-spm-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-release-spm-
+
+      - name: Run GlanceTests
+        run: swift run GlanceTests
+
+      - name: Import Developer ID certificate (if configured)
+        id: signing
+        env:
+          CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [[ -n "$CERT_P12" && -n "$SIGN_IDENTITY" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+            CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+            echo "$CERT_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            rm -f "$CERT_PATH"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package release artifacts (.zip, .dmg, SHA256SUMS.txt)
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: |
+          args=(--version "${{ steps.meta.outputs.version }}" --build-number "${{ github.run_number }}")
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            args+=(--sign-identity "$SIGN_IDENTITY")
+            if [[ -n "$NOTARY_KEY_ID" && -n "$NOTARY_ISSUER_ID" && -n "$NOTARY_KEY_P8" ]]; then
+              key_file="$RUNNER_TEMP/AuthKey.p8"
+              echo "$NOTARY_KEY_P8" | base64 --decode > "$key_file"
+              export APPLE_NOTARY_KEY_PATH="$key_file"
+              export APPLE_NOTARY_KEY_ID="$NOTARY_KEY_ID"
+              export APPLE_NOTARY_ISSUER_ID="$NOTARY_ISSUER_ID"
+              args+=(--notarize)
+            fi
+          fi
+          ./scripts/release.sh "${args[@]}" --print-cask > "$RUNNER_TEMP/cask.rb"
+          cat "$RUNNER_TEMP/cask.rb" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build release notes
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          SIGNED="${{ steps.signing.outputs.signed }}"
+          {
+            echo "## Rex Glance ${TAG}"
+            echo ""
+            echo "### Quick Install (macOS 15+, Apple Silicon)"
+            echo '```bash'
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash -s -- --version ${TAG} --setup-rex"
+            echo '```'
+            echo ""
+            if [[ "$SIGNED" != "true" ]]; then
+              echo "> **Pilot / Beta Signing Notice:** This release is ad-hoc signed (not yet Apple notarized)."
+              echo "> \`install.sh\` verifies SHA-256 and clears quarantine automatically. If installing manually from the \`.zip\` or \`.dmg\`, run:"
+              echo "> \`\`\`bash"
+              echo "> xattr -dr com.apple.quarantine \"/Applications/Rex Glance.app\""
+              echo "> \`\`\`"
+              echo ""
+            fi
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$TAG" dist/release/* \
+              --title "Rex Glance ${TAG}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              $PRERELEASE_FLAG
+          fi
