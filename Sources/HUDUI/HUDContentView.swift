@@ -1,3 +1,4 @@
+import AppKit
 import GlanceCore
 import SwiftUI
 
@@ -106,6 +107,7 @@ struct HUDContentView: View {
         .font(.system(size: 11))
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+        .background(WindowDragArea())
     }
 
     private func reviewBanner(_ review: ReviewContext) -> some View {
@@ -280,6 +282,17 @@ struct HUDContentView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }
 

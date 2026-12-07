@@ -19,6 +19,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         )
         window.title = "Rex Glance Settings"
         window.isReleasedWhenClosed = false
+        // Float above the HUD panel so Settings is immediately usable and shows live HUD appearance changes.
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         let host = NSHostingView(rootView: SettingsView(model: model))
         host.sizingOptions = []
         window.contentView = host
@@ -38,6 +41,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         model.refreshSockets()
         NSApp.activate()
         if !window.isVisible { window.center() }
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
     }
 

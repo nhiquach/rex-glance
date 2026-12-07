@@ -24,7 +24,7 @@ final class GlancePanel: NSPanel {
         animationBehavior = .none
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        isMovable = false
+        isMovable = true
         setAccessibilityLabel("Rex Glance")
     }
 
