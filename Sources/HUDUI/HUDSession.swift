@@ -94,6 +94,34 @@ final class HUDSession {
     }
     var imageSelection: SteeringAnchor?
     var jsonSelection: String?
+    var inboxItems: [InboxItem] = []
+    var activeInboxID: UUID?
+    var showsInboxPopover = false
+    var deliveryNotice: DeliveryOutcome?
+    var isReviewExpired = false
+    var displacedNoteIDs: Set<UUID> = []
+    var onParkReview: (@MainActor (UUID) -> Void)?
+    var onSelectInboxItem: (@MainActor (UUID) -> Void)?
+    var onJumpToOrigin: (@MainActor (UUID?) -> Void)?
+    var onReloadDocument: (@MainActor () -> Void)?
+    var onCopyRecoverablePayload: (@MainActor (String) -> Void)?
+    var onFirstSelectableReady: (@MainActor (String, String?) -> Void)?
+
+    func markReviewExpired() {
+        isReviewExpired = true
+    }
+
+    func parkReview() {
+        guard let review else {
+            close?()
+            return
+        }
+        onParkReview?(review.reviewID)
+    }
+
+    func applyReloadedDocument(_ document: LoadedDocument) {
+        present(document)
+    }
     var imageMarkers: [SteeringAnchor] = []
     var composerRow: CodeNavigation.RowID?
     var noteRows: [UUID: CodeNavigation.RowID] = [:]

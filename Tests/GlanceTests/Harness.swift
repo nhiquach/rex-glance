@@ -72,6 +72,9 @@ struct GlanceTestsMain {
         SettingsTests.register(runner)
         DiffViewTests.register(runner)
         DOMGroundingTests.register(runner)
+        InboxLifecycleTests.register(runner)
+        DeliveryAndJumpTests.register(runner)
+        SearchSwitcherTests.register(runner)
         let code = await runner.run(filter: filter)
         exit(code)
     }

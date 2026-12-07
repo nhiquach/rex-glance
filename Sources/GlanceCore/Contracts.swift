@@ -172,22 +172,93 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
     }
 }
 
+public enum DeliveryOutcome: Codable, Sendable, Equatable {
+    case rpcReturned(reviewID: UUID, decision: ReviewDecision)
+    case rexBlockSent(server: String?, sessionID: String?, blockID: String, bytesSent: Int)
+    case clipboardFallback(reason: String, payload: String)
+    case cropUploadFailed(server: String, failedCount: Int, detail: String)
+
+    public var isRecoverableFailure: Bool {
+        switch self {
+        case .clipboardFallback, .cropUploadFailed: true
+        case .rpcReturned, .rexBlockSent: false
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case let .rpcReturned(_, decision):
+            return "Returned \(decision.rawValue) directly to waiting agent"
+        case let .rexBlockSent(server, _, blockID, _):
+            let host = server.map { "\($0) · " } ?? ""
+            return "Delivered to Rex block \(host)\(blockID)"
+        case let .clipboardFallback(reason, _):
+            return "Copied to clipboard only (\(reason))"
+        case let .cropUploadFailed(server, failedCount, detail):
+            let noun = failedCount == 1 ? "crop" : "crops"
+            return "Failed to upload \(failedCount) visual \(noun) to \(server): \(detail)"
+        }
+    }
+}
+
+public enum CropAttachmentStatus: String, Codable, Sendable, Equatable {
+    case attached
+    case uploadFailed = "upload_failed"
+}
+
+public struct SummonMetrics: Codable, Sendable, Equatable {
+    public var shortcutToPanelMs: Double
+    public var shortcutToFirstSelectableMs: Double?
+    public var firstSelectableKind: String?
+    public var transport: TransportKind?
+    public var missingDiffLabel: String?
+
+    public init(
+        shortcutToPanelMs: Double,
+        shortcutToFirstSelectableMs: Double? = nil,
+        firstSelectableKind: String? = nil,
+        transport: TransportKind? = nil,
+        missingDiffLabel: String? = nil
+    ) {
+        self.shortcutToPanelMs = shortcutToPanelMs
+        self.shortcutToFirstSelectableMs = shortcutToFirstSelectableMs
+        self.firstSelectableKind = firstSelectableKind
+        self.transport = transport
+        self.missingDiffLabel = missingDiffLabel
+    }
+}
+
+public enum PaneJumpResult: Sendable, Equatable {
+    case focused(destination: String)
+    case failed(destination: String, reason: String)
+}
+
+public protocol RexOriginJumperProtocol: Sendable {
+    func jump(server: String?, sessionID: String?, blockID: String) async -> PaneJumpResult
+}
+
 public struct ReviewResult: Codable, Sendable, Equatable {
     public var reviewID: UUID
     public var decision: ReviewDecision
     public var notes: [SteeringNote]
     public var formattedNotes: String
+    public var deliveryOutcome: DeliveryOutcome?
+    public var failedCropCount: Int?
 
     public init(
         reviewID: UUID,
         decision: ReviewDecision,
         notes: [SteeringNote] = [],
-        formattedNotes: String = ""
+        formattedNotes: String = "",
+        deliveryOutcome: DeliveryOutcome? = nil,
+        failedCropCount: Int? = nil
     ) {
         self.reviewID = reviewID
         self.decision = decision
         self.notes = notes
         self.formattedNotes = formattedNotes
+        self.deliveryOutcome = deliveryOutcome
+        self.failedCropCount = failedCropCount
     }
 }
 
@@ -195,15 +266,24 @@ public struct ReviewContext: Sendable, Equatable {
     public var reviewID: UUID
     public var question: String?
     public var actions: [ReviewAction]
+    public var deadlineAt: Date?
+    public var originLabel: String?
+    public var canJumpToOrigin: Bool
 
     public init(
         reviewID: UUID,
         question: String? = nil,
-        actions: [ReviewAction] = [.approve, .requestChanges]
+        actions: [ReviewAction] = [.approve, .requestChanges],
+        deadlineAt: Date? = nil,
+        originLabel: String? = nil,
+        canJumpToOrigin: Bool = false
     ) {
         self.reviewID = reviewID
         self.question = question
         self.actions = actions
+        self.deadlineAt = deadlineAt
+        self.originLabel = originLabel
+        self.canJumpToOrigin = canJumpToOrigin
     }
 }
 
@@ -222,6 +302,10 @@ public struct InboxItem: Codable, Sendable, Equatable, Identifiable {
     public var status: String
     public var question: String?
     public var createdAt: Date
+    public var deadlineAt: Date?
+    public var hasParkedDraft: Bool
+    public var isExpired: Bool
+    public var lastDelivery: DeliveryOutcome?
     public var target: GlanceTarget?
     public var reviewRequest: ReviewRequest?
 
@@ -235,6 +319,10 @@ public struct InboxItem: Codable, Sendable, Equatable, Identifiable {
         status: String,
         question: String? = nil,
         createdAt: Date = Date(),
+        deadlineAt: Date? = nil,
+        hasParkedDraft: Bool = false,
+        isExpired: Bool = false,
+        lastDelivery: DeliveryOutcome? = nil,
         target: GlanceTarget? = nil,
         reviewRequest: ReviewRequest? = nil
     ) {
@@ -247,8 +335,36 @@ public struct InboxItem: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.question = question
         self.createdAt = createdAt
+        self.deadlineAt = deadlineAt
+        self.hasParkedDraft = hasParkedDraft
+        self.isExpired = isExpired
+        self.lastDelivery = lastDelivery
         self.target = target
         self.reviewRequest = reviewRequest
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, server, sessionID, blockID, label, status, question, createdAt
+        case deadlineAt, hasParkedDraft, isExpired, lastDelivery, target, reviewRequest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        kind = try container.decode(InboxItemKind.self, forKey: .kind)
+        server = try container.decodeIfPresent(String.self, forKey: .server)
+        sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID)
+        blockID = try container.decodeIfPresent(String.self, forKey: .blockID)
+        label = try container.decode(String.self, forKey: .label)
+        status = try container.decode(String.self, forKey: .status)
+        question = try container.decodeIfPresent(String.self, forKey: .question)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        deadlineAt = try container.decodeIfPresent(Date.self, forKey: .deadlineAt)
+        hasParkedDraft = try container.decodeIfPresent(Bool.self, forKey: .hasParkedDraft) ?? false
+        isExpired = try container.decodeIfPresent(Bool.self, forKey: .isExpired) ?? false
+        lastDelivery = try container.decodeIfPresent(DeliveryOutcome.self, forKey: .lastDelivery)
+        target = try container.decodeIfPresent(GlanceTarget.self, forKey: .target)
+        reviewRequest = try container.decodeIfPresent(ReviewRequest.self, forKey: .reviewRequest)
     }
 }
 
@@ -288,6 +404,8 @@ public struct IPCResponse: Codable, Sendable, Equatable {
     public var recentTargets: [String]?
     public var reviewResult: ReviewResult?
     public var inboxItems: [InboxItem]?
+    public var lastDelivery: DeliveryOutcome?
+    public var summonMetrics: SummonMetrics?
 
     public init(
         ok: Bool,
@@ -295,7 +413,9 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         latencyMs: Double? = nil,
         recentTargets: [String]? = nil,
         reviewResult: ReviewResult? = nil,
-        inboxItems: [InboxItem]? = nil
+        inboxItems: [InboxItem]? = nil,
+        lastDelivery: DeliveryOutcome? = nil,
+        summonMetrics: SummonMetrics? = nil
     ) {
         self.ok = ok
         self.message = message
@@ -303,6 +423,8 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         self.recentTargets = recentTargets
         self.reviewResult = reviewResult
         self.inboxItems = inboxItems
+        self.lastDelivery = lastDelivery
+        self.summonMetrics = summonMetrics
     }
 }
 
@@ -640,6 +762,8 @@ public struct SteeringNote: Codable, Sendable, Equatable, Identifiable {
     public var anchor: SteeringAnchor
     public var note: String
     public var cropPath: String?
+    public var cropStatus: CropAttachmentStatus?
+    public var cropError: String?
     public var element: DOMElementInfo?
 
     public init(
@@ -648,6 +772,8 @@ public struct SteeringNote: Codable, Sendable, Equatable, Identifiable {
         anchor: SteeringAnchor,
         note: String,
         cropPath: String? = nil,
+        cropStatus: CropAttachmentStatus? = nil,
+        cropError: String? = nil,
         element: DOMElementInfo? = nil
     ) {
         self.id = id
@@ -655,6 +781,8 @@ public struct SteeringNote: Codable, Sendable, Equatable, Identifiable {
         self.anchor = anchor
         self.note = note
         self.cropPath = cropPath
+        self.cropStatus = cropStatus
+        self.cropError = cropError
         self.element = element
     }
 }
@@ -668,11 +796,27 @@ public struct InjectionResult: Codable, Sendable, Equatable {
     public var channel: InjectionChannel
     public var payload: String
     public var bytesSent: Int
+    public var targetServer: String?
+    public var targetSessionID: String?
+    public var targetBlockID: String?
+    public var fallbackReason: String?
 
-    public init(channel: InjectionChannel, payload: String, bytesSent: Int) {
+    public init(
+        channel: InjectionChannel,
+        payload: String,
+        bytesSent: Int,
+        targetServer: String? = nil,
+        targetSessionID: String? = nil,
+        targetBlockID: String? = nil,
+        fallbackReason: String? = nil
+    ) {
         self.channel = channel
         self.payload = payload
         self.bytesSent = bytesSent
+        self.targetServer = targetServer
+        self.targetSessionID = targetSessionID
+        self.targetBlockID = targetBlockID
+        self.fallbackReason = fallbackReason
     }
 }
 
@@ -696,6 +840,12 @@ public protocol HUDPresenting: AnyObject {
     var onCaptureSnapshot: (@MainActor (String, Data) -> Void)? { get set }
     var onBindNote: (@MainActor (UUID, String) -> Void)? { get set }
     var onOpenSettings: (@MainActor () -> Void)? { get set }
+    var onParkReview: (@MainActor (UUID) -> Void)? { get set }
+    var onSelectInboxItem: (@MainActor (UUID) -> Void)? { get set }
+    var onJumpToOrigin: (@MainActor (UUID?) -> Void)? { get set }
+    var onReloadDocument: (@MainActor () -> Void)? { get set }
+    var onCopyRecoverablePayload: (@MainActor (String) -> Void)? { get set }
+    var onFirstSelectableReady: (@MainActor (String, String?) -> Void)? { get set }
     func applyAppearance(_ appearance: HUDAppearanceSettings)
     func showLoading(message: String, anchorFrame: CGRect?)
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
@@ -715,6 +865,14 @@ public protocol HUDPresenting: AnyObject {
         onCompleteReview: @escaping @Sendable (ReviewDecision, [SteeringNote]) -> Void
     )
     func dismiss()
+    @discardableResult
+    func parkActiveReview() -> Bool
+    func hasParkedState(for reviewID: UUID) -> Bool
+    func clearParkedState(for reviewID: UUID)
+    func markReviewExpired(_ reviewID: UUID)
+    func updateInboxItems(_ items: [InboxItem], activeID: UUID?)
+    func updateDeliveryNotice(_ outcome: DeliveryOutcome?)
+    func updateReloadResult(_ document: LoadedDocument)
 }
 
 public extension HUDPresenting {
@@ -733,7 +891,52 @@ public extension HUDPresenting {
         set {}
     }
 
+    var onParkReview: (@MainActor (UUID) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onSelectInboxItem: (@MainActor (UUID) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onJumpToOrigin: (@MainActor (UUID?) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onReloadDocument: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onCopyRecoverablePayload: (@MainActor (String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onFirstSelectableReady: (@MainActor (String, String?) -> Void)? {
+        get { nil }
+        set {}
+    }
+
     func applyAppearance(_ appearance: HUDAppearanceSettings) {}
+
+    @discardableResult
+    func parkActiveReview() -> Bool { false }
+
+    func hasParkedState(for reviewID: UUID) -> Bool { false }
+
+    func clearParkedState(for reviewID: UUID) {}
+
+    func markReviewExpired(_ reviewID: UUID) {}
+
+    func updateInboxItems(_ items: [InboxItem], activeID: UUID?) {}
+
+    func updateDeliveryNotice(_ outcome: DeliveryOutcome?) {}
+
+    func updateReloadResult(_ document: LoadedDocument) {}
 
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?) {
         showError("\(title)\n\(detail)", anchorFrame: anchorFrame)
