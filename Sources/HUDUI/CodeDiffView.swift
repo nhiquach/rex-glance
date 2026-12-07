@@ -6,6 +6,7 @@ struct CodeDiffView: View {
     let session: HUDSession
     let navigation: CodeNavigation
     @Environment(\.glanceAppearance) private var appearance
+    @Environment(\.colorScheme) private var colorScheme
     @State private var rowFrames: [CodeNavigation.RowID: CGRect] = [:]
     @State private var dragOrigin: CodeNavigation.RowID?
 
@@ -58,7 +59,8 @@ struct CodeDiffView: View {
             }
         }
         .font(codeFont)
-        .background(.black.opacity(0.045))
+        .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.18))
+        .background(colorScheme == .dark ? Color.black.opacity(0.22) : Color.white)
     }
 
     private func calloutCard(_ callout: AgentCallout, width: CGFloat) -> some View {
@@ -111,7 +113,7 @@ struct CodeDiffView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .frame(minWidth: width, minHeight: 24, alignment: .leading)
-                .background(Color.accentColor.opacity(0.095))
+                .background(colorScheme == .dark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0))
         case let .fold(range):
             let expanded = navigation.isExpanded(row.id)
             let label = "\(range.count) unchanged \(range.count == 1 ? "line" : "lines")"
@@ -139,7 +141,9 @@ struct CodeDiffView: View {
             if navigation.isDiff { gutter(line.oldLineNumber) }
             gutter(line.newLineNumber)
             Text(line.kind == .addition ? "+" : line.kind == .deletion ? "−" : "")
-                .foregroundStyle(line.kind == .deletion ? .red : .green)
+                .foregroundStyle(line.kind == .deletion
+                    ? (colorScheme == .dark ? Color.red : Color(red: 0.78, green: 0.14, blue: 0.16))
+                    : (colorScheme == .dark ? Color.green : Color(red: 0.10, green: 0.50, blue: 0.22)))
                 .frame(width: 20)
             highlightedText(line, id: row.id)
                 .fixedSize(horizontal: true, vertical: false)
@@ -149,11 +153,11 @@ struct CodeDiffView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if navigation.isSelected(row.id) {
-                Color.accentColor.opacity(navigation.hasExplicitSelection ? 0.24 : 0.10)
+                Color.accentColor.opacity(navigation.hasExplicitSelection ? 0.22 : 0.10)
             } else if line.kind == .addition {
-                Color.green.opacity(0.11)
+                colorScheme == .dark ? Color.green.opacity(0.13) : Color(red: 0.88, green: 0.98, blue: 0.90)
             } else if line.kind == .deletion {
-                Color.red.opacity(0.11)
+                colorScheme == .dark ? Color.red.opacity(0.14) : Color(red: 1.0, green: 0.91, blue: 0.91)
             }
         }
         .contentShape(Rectangle())
@@ -204,11 +208,18 @@ struct CodeDiffView: View {
             attributed = session.deletedCode[id]
         }
         guard let attributed else { return Text(verbatim: line.displayText) }
+        let resolvedAppearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
         var text = AttributedString()
         let source = attributed.string as NSString
         attributed.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: attributed.length)) { color, range, _ in
             var span = AttributedString(source.substring(with: range))
-            if let color = color as? NSColor { span.foregroundColor = Color(nsColor: color) }
+            if let color = color as? NSColor {
+                var resolved = color
+                resolvedAppearance?.performAsCurrentDrawingAppearance {
+                    resolved = color.usingColorSpace(.sRGB) ?? color
+                }
+                span.foregroundColor = Color(nsColor: resolved)
+            }
             text.append(span)
         }
         return Text(text)

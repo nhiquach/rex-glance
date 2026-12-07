@@ -2,6 +2,7 @@ import GlanceCore
 import SwiftUI
 
 struct JSONTreeView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let session: HUDSession
     let root: JSONTreeNode
     @State private var collapsed: Set<String> = []
@@ -64,6 +65,7 @@ struct JSONTreeView: View {
                 if session.jsonSelection != nil && session.queue.draft != nil { proxy.scrollTo("composer", anchor: .bottom) }
             }
         }
+        .background(colorScheme == .dark ? Color.clear : Color.white)
     }
 
     private var visibleNodes: [(node: JSONTreeNode, depth: Int)] {

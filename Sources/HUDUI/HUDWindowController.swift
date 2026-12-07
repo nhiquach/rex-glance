@@ -21,15 +21,36 @@ private final class PanelContent {
     var appearance = HUDAppearanceSettings()
 }
 
+private extension ThemeOverride {
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .dark: .dark
+        case .light: .light
+        }
+    }
+}
+
 private struct PanelRootView: View {
     let content: PanelContent
 
     var body: some View {
         if let session = content.session {
-            HUDContentView(session: session)
+            ThemedHUDContainer(session: session)
                 .id(ObjectIdentifier(session))
                 .environment(\.glanceAppearance, content.appearance)
+                .preferredColorScheme(content.appearance.theme.preferredColorScheme)
         }
+    }
+}
+
+private struct ThemedHUDContainer: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let session: HUDSession
+
+    var body: some View {
+        HUDContentView(session: session)
+            .background(colorScheme == .light ? Color(red: 0.97, green: 0.97, blue: 0.98) : .clear)
     }
 }
 
@@ -37,6 +58,7 @@ private struct PanelRootView: View {
 public final class HUDWindowController: HUDPresenting {
     private let content = PanelContent()
     private var panel: GlancePanel?
+    private var effectView: NSVisualEffectView?
     private var anchor: CGRect?
     public var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     public var onBindNote: (@MainActor (UUID, String) -> Void)?
@@ -48,7 +70,17 @@ public final class HUDWindowController: HUDPresenting {
 
     public func applyAppearance(_ appearance: HUDAppearanceSettings) {
         content.appearance = appearance
-        panel?.appearance = windowAppearance
+        updatePanelTheme()
+    }
+
+    private func updatePanelTheme() {
+        guard let panel else { return }
+        panel.appearance = windowAppearance
+        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectView?.material = isDark ? .hudWindow : .windowBackground
+        effectView?.layer?.borderColor = isDark
+            ? NSColor.white.withAlphaComponent(0.18).cgColor
+            : NSColor.black.withAlphaComponent(0.14).cgColor
     }
 
     private var windowAppearance: NSAppearance? {
@@ -154,14 +186,18 @@ public final class HUDWindowController: HUDPresenting {
         let panel = GlancePanel()
         panel.appearance = windowAppearance
         let effect = NSVisualEffectView()
-        effect.material = .hudWindow
+        let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effect.material = isDark ? .hudWindow : .windowBackground
         effect.blendingMode = .behindWindow
         effect.state = .active
         effect.wantsLayer = true
         effect.layer?.cornerRadius = 14
         effect.layer?.masksToBounds = true
-        effect.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.48).cgColor
+        effect.layer?.borderColor = isDark
+            ? NSColor.white.withAlphaComponent(0.18).cgColor
+            : NSColor.black.withAlphaComponent(0.14).cgColor
         effect.layer?.borderWidth = 1 / max(1, panel.backingScaleFactor)
+        effectView = effect
 
         let host = NSHostingView(rootView: PanelRootView(content: content))
         host.translatesAutoresizingMaskIntoConstraints = false
@@ -179,6 +215,7 @@ public final class HUDWindowController: HUDPresenting {
     private func showPanel(over anchorFrame: CGRect?) {
         let panel = panel ?? makePanel()
         self.panel = panel
+        updatePanelTheme()
         panel.handleKey = { [weak session = content.session] event in
             session?.handleKey(event) ?? false
         }
