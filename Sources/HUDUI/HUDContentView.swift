@@ -77,12 +77,30 @@ struct HUDContentView: View {
                     modeButton("Diff", selected: session.usesCode && navigation.isDiff, help: "Show diff (D)", action: session.showDiff)
                 }
                 modeButton("File", selected: session.usesCode && !navigation.isDiff, help: "Show raw file", action: session.showFile)
+                if session.usesCode {
+                    modeButton("Wrap", selected: session.wrapLines, help: "Toggle line wrap (W)") {
+                        session.wrapLines.toggle()
+                    }
+                }
                 if session.canPreview {
                     let isJSON = session.document?.kind == .json
                     modeButton(isJSON ? "Tree" : "Preview", selected: session.showsPreview,
                                help: isJSON || navigation.isDiff ? "Toggle preview" : "Toggle preview (P)",
                                action: session.togglePreview)
                 }
+            }
+            if session.onToggleExpand != nil {
+                Button(action: { session.onToggleExpand?() }) {
+                    Image(systemName: session.isExpanded
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                        .background(.primary.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(session.isExpanded ? "Restore HUD size" : "Expand HUD")
+                .accessibilityLabel(session.isExpanded ? "Restore HUD size" : "Expand HUD")
             }
             if session.onOpenSettings != nil {
                 Button(action: { session.onOpenSettings?() }) {

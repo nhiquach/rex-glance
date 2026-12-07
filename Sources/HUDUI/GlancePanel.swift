@@ -3,14 +3,18 @@ import QuartzCore
 
 @MainActor
 final class GlancePanel: NSPanel {
+    static let defaultSize = CGSize(width: 880, height: 560)
     var handleKey: ((NSEvent) -> Bool)?
+    private(set) var isExpanded = false
+    private var preferredSize = GlancePanel.defaultSize
+    private var sizeBeforeExpand: CGSize?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 880, height: 560),
-                   styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+        super.init(contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+                   styleMask: [.nonactivatingPanel, .borderless, .resizable, .fullSizeContentView],
                    backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -25,6 +29,7 @@ final class GlancePanel: NSPanel {
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isMovable = true
+        minSize = NSSize(width: 620, height: 380)
         setAccessibilityLabel("Rex Glance")
     }
 
@@ -33,8 +38,37 @@ final class GlancePanel: NSPanel {
         super.sendEvent(event)
     }
 
+    func rememberSize() {
+        guard isVisible else { return }
+        preferredSize = frame.size
+    }
+
+    @discardableResult
+    func toggleExpand() -> Bool {
+        guard let screen = self.screen ?? NSScreen.main else { return isExpanded }
+        let visible = screen.visibleFrame.insetBy(dx: 28, dy: 28)
+        let targetFrame: CGRect
+        if isExpanded {
+            let restore = sizeBeforeExpand ?? Self.defaultSize
+            let width = min(max(restore.width, minSize.width), visible.width)
+            let height = min(max(restore.height, minSize.height), visible.height)
+            let x = min(max(frame.midX - width / 2, visible.minX), visible.maxX - width)
+            let y = min(max(frame.midY - height / 2, visible.minY), visible.maxY - height)
+            targetFrame = CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
+            isExpanded = false
+            preferredSize = targetFrame.size
+        } else {
+            sizeBeforeExpand = frame.size
+            targetFrame = visible
+            isExpanded = true
+            preferredSize = visible.size
+        }
+        setFrame(targetFrame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        return isExpanded
+    }
+
     func summon(over anchor: CGRect?) {
-        if let frame = Self.position(over: anchor, preferredSize: CGSize(width: 880, height: 560)) {
+        if !isVisible, let frame = Self.position(over: anchor, preferredSize: preferredSize) {
             setFrame(frame, display: false)
         }
         guard !isVisible else { return }

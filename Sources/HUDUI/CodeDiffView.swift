@@ -26,17 +26,47 @@ struct CodeDiffView: View {
         (gutterWidth + 3) * (navigation.isDiff ? 2 : 1) + 21
     }
 
+    private var resolvedNSFont: NSFont {
+        let family = RexThemeLoader.resolveFontFamily(appearance.fontFamily)
+        if family == HUDAppearanceSettings.systemFontFamily {
+            return NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
+        }
+        return NSFont(name: family, size: appearance.fontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
+    }
+
+    private var widestRowWidth: CGFloat {
+        // Measure the longest few lines with the active monospace font so horizontal ScrollView gets exact content width.
+        var longest: [(utf16: Int, text: String)] = []
+        for row in navigation.rows {
+            guard let text = row.line?.displayText else { continue }
+            let count = text.utf16.count
+            if longest.count < 3 {
+                longest.append((count, text))
+                longest.sort { $0.utf16 > $1.utf16 }
+            } else if count > longest[2].utf16 {
+                longest[2] = (count, text)
+                longest.sort { $0.utf16 > $1.utf16 }
+            }
+        }
+        let attrs: [NSAttributedString.Key: Any] = [.font: resolvedNSFont]
+        let maxTextWidth = longest.map { ceil(($0.text as NSString).size(withAttributes: attrs).width) }.max() ?? 0
+        return ceil(codeInset + maxTextWidth + 28)
+    }
+
     var body: some View {
         GeometryReader { geometry in
+            let viewportWidth = geometry.size.width
+            let contentWidth = session.wrapLines ? viewportWidth : max(viewportWidth, widestRowWidth)
             ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView(session.wrapLines ? [.vertical] : [.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(navigation.rows) { row in
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(session.callouts(above: row)) { callout in
-                                    calloutCard(callout, width: geometry.size.width)
+                                    calloutCard(callout, width: viewportWidth)
                                 }
-                                rowView(row, width: geometry.size.width)
+                                rowView(row, width: contentWidth, viewportWidth: viewportWidth)
                             }
                             .id(row.id)
                         }
@@ -44,7 +74,7 @@ struct CodeDiffView: View {
                     .padding(.vertical, 7)
                     .coordinateSpace(name: Self.coordinateSpace)
                     .onPreferenceChange(LineFrames.self) { rowFrames = $0 }
-                    .frame(minWidth: geometry.size.width)
+                    .frame(width: contentWidth, alignment: .leading)
                 }
                 .defaultScrollAnchor(.topLeading)
                 .onAppear { revealCursor(using: proxy) }
@@ -103,7 +133,7 @@ struct CodeDiffView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: CodeNavigation.Row, width: CGFloat) -> some View {
+    private func rowView(_ row: CodeNavigation.Row, width: CGFloat, viewportWidth: CGFloat) -> some View {
         switch row.id {
         case let .hunk(index):
             let hunk = navigation.hunks[index]
@@ -111,7 +141,8 @@ struct CodeDiffView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(palette?.contentSecondary.swiftUIColor ?? .secondary)
                 .padding(.horizontal, 12)
-                .frame(minWidth: width, minHeight: 24, alignment: .leading)
+                .frame(width: width, alignment: .leading)
+                .frame(minHeight: 24)
                 .background(palette?.surfaceRaised.swiftUIColor
                     ?? (colorScheme == .dark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0)))
         case let .fold(range):
@@ -122,7 +153,8 @@ struct CodeDiffView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 13)
-                    .frame(minWidth: width, minHeight: 24, alignment: .leading)
+                    .frame(width: width, alignment: .leading)
+                    .frame(minHeight: 24)
                     .background(navigation.cursor == row.id ? Color.accentColor.opacity(0.23) : .primary.opacity(0.045))
                     .contentShape(Rectangle())
             }
@@ -131,13 +163,13 @@ struct CodeDiffView: View {
         case .file, .change:
             if let line = row.line {
                 lineView(row, line: line, width: width)
-                rowNotes(row, line: line, width: width)
+                rowNotes(row, line: line, width: viewportWidth)
             }
         }
     }
 
     private func lineView(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat) -> some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             if navigation.isDiff { gutter(line.oldLineNumber) }
             gutter(line.newLineNumber)
             Text(line.kind == .addition ? "+" : line.kind == .deletion ? "−" : "")
@@ -146,11 +178,12 @@ struct CodeDiffView: View {
                     : (palette?.success.swiftUIColor ?? (colorScheme == .dark ? Color.green : Color(red: 0.10, green: 0.50, blue: 0.22))))
                 .frame(width: 20)
             highlightedText(line, id: row.id)
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: !session.wrapLines, vertical: true)
+                .frame(maxWidth: session.wrapLines ? .infinity : nil, alignment: .leading)
                 .padding(.trailing, 14)
         }
-        .frame(minWidth: width, minHeight: 19, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(width: width, alignment: .leading)
+        .frame(minHeight: 19)
         .background {
             if navigation.isSelected(row.id) {
                 (palette?.accent.swiftUIColor ?? Color.accentColor)

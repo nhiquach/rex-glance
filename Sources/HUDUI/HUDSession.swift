@@ -81,6 +81,8 @@ final class HUDSession {
     var deletedCode: [CodeNavigation.RowID: NSAttributedString] = [:]
     var preview: PreparedPreview?
     var showsPreview = false
+    var wrapLines = false
+    var isExpanded = false
     var scrollRequest = 0
     var zoom: CGFloat = 1
     var imageCompareMode: ImageCompareMode = .afterOnly
@@ -117,6 +119,7 @@ final class HUDSession {
     @ObservationIgnored var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     @ObservationIgnored var onBindNote: (@MainActor (UUID, String) -> Void)?
     @ObservationIgnored var onOpenSettings: (@MainActor () -> Void)?
+    @ObservationIgnored var onToggleExpand: (() -> Void)?
     @ObservationIgnored var close: (() -> Void)?
     @ObservationIgnored weak var webBrowser: WebBrowser?
     private var webSnapshots: [String: WebSnapshot] = [:]
@@ -561,6 +564,8 @@ final class HUDSession {
             }
         case "d" where navigation != nil:
             toggleMode()
+        case "w" where usesCode:
+            wrapLines.toggle()
         case "p" where !usesCode && canPreview:
             togglePreview()
         case "p" where canPreview && navigation?.isDiff != true:

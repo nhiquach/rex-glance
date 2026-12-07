@@ -155,6 +155,7 @@ public final class HUDWindowController: HUDPresenting {
 
     public func dismiss() {
         guard let session = content.session else { return }
+        panel?.rememberSize()
         anchor = nil
         panel?.handleKey = nil
         panel?.orderOut(nil)
@@ -187,6 +188,11 @@ public final class HUDWindowController: HUDPresenting {
         }
         session.onOpenSettings = { [weak self] in
             self?.onOpenSettings?()
+        }
+        session.isExpanded = panel?.isExpanded ?? false
+        session.onToggleExpand = { [weak self, weak session] in
+            guard let self, let expanded = self.panel?.toggleExpand() else { return }
+            session?.isExpanded = expanded
         }
         session.close = { [weak self, weak session] in
             guard let self, let session, self.content.session === session else { return }
