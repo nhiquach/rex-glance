@@ -37,6 +37,12 @@ jobs:
       - name: Run GlanceTests
         run: swift run GlanceTests
 
+      - name: Run RemoteCLI Python tests
+        run: python3 -m unittest discover -s Tests/RemoteCLI -v
+
+      - name: Validate shell scripts
+        run: bash -n scripts/package-app.sh scripts/release.sh scripts/glance-tunnel.sh install.sh
+
       - name: Build and verify Rex Glance.app bundle
         run: |
           ./scripts/package-app.sh

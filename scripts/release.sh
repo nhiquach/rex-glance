@@ -119,6 +119,8 @@ if ! "$skip_dmg"; then
 fi
 
 cp "$PWD/rex-plugin/glance.lua" "$release_dir/glance.lua"
+cp "$PWD/scripts/glance-remote" "$release_dir/glance-remote"
+cp "$PWD/scripts/glance-tunnel.sh" "$release_dir/glance-tunnel.sh"
 
 (
     cd "$release_dir"

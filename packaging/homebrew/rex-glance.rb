@@ -1,9 +1,9 @@
 # Template Homebrew Cask for nhiquach/homebrew-tap (Casks/rex-glance.rb).
 # Generate a release-ready copy with the exact version and SHA-256 via:
-#   ./scripts/release.sh --version 0.2.0-beta.1 --print-cask
+#   ./scripts/release.sh --version 0.3.0-beta.1 --print-cask
 
 cask "rex-glance" do
-  version "0.2.0-beta.1"
+  version "0.3.0-beta.1"
   sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
 
   url "https://github.com/nhiquach/rex-glance/releases/download/v#{version}/RexGlance-#{version}-macos-arm64.zip"

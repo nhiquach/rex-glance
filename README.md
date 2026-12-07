@@ -14,11 +14,11 @@ Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding age
 
 - **Sub-50ms floating inspection:** Automatically extracts touched file paths from the focused Rex pane and opens a translucent HUD centered over your Rex window without stealing app activation.
 - **Rich native viewers:** Tree-sitter syntax-highlighted diffs & files (Swift, TypeScript, Go, Rust, JSON, Bash) with collapsible unchanged hunks, rendered Markdown preview, interactive JSON tree, and zoomable image preview.
-- **Blocking agent review gates:** Agents can summon `glance review ... --wait --json`, attach inline `--callout` highlights on risky lines, compare `--compare before.png after.png` screenshots with a swipe slider, and receive structured JSON approval or change requests.
+- **Blocking agent review gates & branch diffs:** Agents can summon `glance review ... --wait --json` (or `--base main` to review an entire branch against a base ref), attach inline `--callout` highlights on risky lines, compare `--compare before.png after.png` screenshots with a swipe slider, and receive structured JSON approval or change requests.
 - **Visual grounding crops:** Drop a pin or bounding box on an image and Rex Glance renders a zoomed annotated PNG crop (and uploads it to remote Rex hosts automatically) alongside `(x, y, w, h)` coordinates for multimodal agents.
 - **Multi-agent Review Inbox:** Watches live Rex events and OSC 7501 `program_status` (`blocked` / `needs_input`) plus pending review gates, showing a menu-bar count badge you can triage sequentially with **`Ctrl+Cmd+G`**.
-- **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview`, `glance_request_review`, `glance_inbox_list`).
-- **Local & remote ready:** Works across local folders, multiplexed SSH (`ControlMaster`) over Tailscale/SSH, and Rex Remote Control (`rex -S` / `rex open`).
+- **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview` and `glance_request_review` with optional `base`/`pwd` support, plus `glance_inbox_list`).
+- **Local & remote ready:** Works across local folders, multiplexed SSH (`ControlMaster`) over Tailscale/SSH, Rex Remote Control (`rex -S` / `rex open`), and remote-initiated blocking reviews via `scripts/glance-remote` + `scripts/glance-tunnel.sh`.
 
 ---
 
@@ -33,7 +33,7 @@ Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding age
 ## Quick Install (Pilot / Beta)
 
 > **Note on macOS Gatekeeper (Pilot / Beta Builds):**
-> Early `v0.2.0-beta` releases are **ad-hoc signed** (not yet notarized with an Apple Developer ID).
+> Early `v0.3.0-beta` releases are **ad-hoc signed** (not yet notarized with an Apple Developer ID).
 > - `install.sh` verifies the SHA-256 checksum and clears the download quarantine attribute automatically.
 > - If you download a `.zip` or `.dmg` manually from GitHub Releases, run:
 >   ```bash
@@ -107,8 +107,8 @@ glance skill show
 ```
 
 To connect an MCP-capable client (Claude Code, Codex, Antigravity, etc.), configure it to launch **`glance mcp`** over stdio. It exposes:
-- `glance_show_preview`
-- `glance_request_review`
+- `glance_show_preview` *(supports optional `base` and `pwd`)*
+- `glance_request_review` *(supports optional `base` and `pwd`)*
 - `glance_inbox_list`
 
 See [rex-plugin/README.md](rex-plugin/README.md) for advanced Lua options (`glance_bin`, `rex_bin`, custom keys, or standalone remote Rex server setup).
@@ -123,6 +123,10 @@ glance open
 
 # Open a specific file at a line/column (or force diff mode)
 glance open Sources/GlanceCore/Contracts.swift:42 --mode diff
+
+# Review an entire branch (commits + uncommitted edits) against a base ref
+glance open --base main
+glance review --base main --question "Ready to merge?" --wait --json
 
 # Open a filename that literally ends with :number
 glance open --literal-path 'fixture:12'
@@ -183,6 +187,17 @@ glance close
 
 Rex Glance runs natively on your Mac and fetches files, diffs, and screenshots from remote Linux or macOS devboxes with ~100–150 ms round-trips using multiplexed SSH (`ControlMaster`) with automatic fallback to `rex cp` / `rex block call`.
 
+Remote coding agents can also trigger blocking reviews directly from a remote Linux/macOS host over a forwarded Unix socket (`rex forward new -R` or OpenSSH reverse socket forwarding):
+
+```bash
+# On your Mac: install glance-remote on the host and forward hud.sock
+./scripts/glance-tunnel.sh my-devbox --install-remote
+
+# On the remote host:
+export GLANCE_SERVER=my-devbox
+glance-remote review --base main --question "Ready to merge?" --wait --json
+```
+
 Read the full setup and troubleshooting guide in **[docs/REMOTE-SETUP.md](docs/REMOTE-SETUP.md)**.
 
 ---
@@ -203,12 +218,13 @@ Read the full setup and troubleshooting guide in **[docs/REMOTE-SETUP.md](docs/R
 - `Sources/RexGlanceApp` — Resident `LSUIElement` menu-bar daemon.
 - `Sources/glance` — Thin CLI client.
 - `rex-plugin/glance.lua` — Rex 1.0.1 Lua plugin.
-- `scripts/` — Pure SwiftPM `.app` packager (`package-app.sh`) and release archive builder (`release.sh`).
+- `scripts/` — Pure SwiftPM `.app` packager (`package-app.sh`), release archive builder (`release.sh`), remote Python CLI (`glance-remote`), and Unix socket tunnel helper (`glance-tunnel.sh`).
 
 ### Build & Test
 
 ```bash
 swift run GlanceTests
+python3 -m unittest discover -s Tests/RemoteCLI -v
 ./scripts/package-app.sh --install-cli
 ```
 
