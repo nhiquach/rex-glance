@@ -182,6 +182,8 @@ struct HUDContentView: View {
         switch document.kind {
         case .image:
             ImageAnnotatorView(session: session, data: document.binaryData, beforeData: document.beforeBinaryData)
+        case let .webURL(url):
+            HUDStatusView(icon: "globe", title: url.absoluteString, detail: "Web preview loading…")
         case let .binaryUnsupported(size):
             let actual = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
             HUDStatusView(icon: "doc.fill", title: "Binary file",

@@ -26,6 +26,7 @@ public enum TargetMode: String, Codable, Sendable, Equatable {
     case diff
     case file
     case asset
+    case web
 }
 
 public enum CalloutSeverity: String, Codable, Sendable, Equatable {
@@ -74,6 +75,7 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
     public var callouts: [AgentCallout]
     public var compareBeforePath: String?
     public var diffBaseRef: String?
+    public var diffContextLines: Int?
 
     public init(
         server: String? = nil,
@@ -89,7 +91,8 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         maxBinaryBytes: Int? = nil,
         callouts: [AgentCallout] = [],
         compareBeforePath: String? = nil,
-        diffBaseRef: String? = nil
+        diffBaseRef: String? = nil,
+        diffContextLines: Int? = nil
     ) {
         self.server = server
         self.blockID = blockID
@@ -105,10 +108,11 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         self.callouts = callouts
         self.compareBeforePath = compareBeforePath
         self.diffBaseRef = diffBaseRef
+        self.diffContextLines = diffContextLines
     }
 
     private enum CodingKeys: String, CodingKey {
-        case server, blockID, sessionID, path, line, column, pwd, mode, fallbackClipboard, literalPath, maxBinaryBytes, callouts, compareBeforePath, diffBaseRef
+        case server, blockID, sessionID, path, line, column, pwd, mode, fallbackClipboard, literalPath, maxBinaryBytes, callouts, compareBeforePath, diffBaseRef, diffContextLines
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +131,7 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         callouts = try container.decodeIfPresent([AgentCallout].self, forKey: .callouts) ?? []
         compareBeforePath = try container.decodeIfPresent(String.self, forKey: .compareBeforePath)
         diffBaseRef = try container.decodeIfPresent(String.self, forKey: .diffBaseRef)
+        diffContextLines = try container.decodeIfPresent(Int.self, forKey: .diffContextLines)
     }
 }
 
@@ -336,6 +341,7 @@ public enum TransportKind: String, Codable, Sendable, Equatable {
 public enum ContentKind: Codable, Sendable, Equatable {
     case code(language: String?)
     case image(mimeType: String)
+    case webURL(URL)
     case json
     case markdown
     case binaryUnsupported(sizeBytes: Int)
@@ -499,6 +505,8 @@ public protocol SteeringInjectorProtocol: Sendable {
 @MainActor
 public protocol HUDPresenting: AnyObject {
     var isVisible: Bool { get }
+    var onCaptureSnapshot: (@MainActor (String, Data) -> Void)? { get set }
+    func applyAppearance(_ appearance: HUDAppearanceSettings)
     func showLoading(message: String, anchorFrame: CGRect?)
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
     func showError(_ message: String, anchorFrame: CGRect?)
@@ -520,6 +528,13 @@ public protocol HUDPresenting: AnyObject {
 }
 
 public extension HUDPresenting {
+    var onCaptureSnapshot: (@MainActor (String, Data) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func applyAppearance(_ appearance: HUDAppearanceSettings) {}
+
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?) {
         showError("\(title)\n\(detail)", anchorFrame: anchorFrame)
     }

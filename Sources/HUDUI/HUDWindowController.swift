@@ -25,6 +25,7 @@ public final class HUDWindowController: HUDPresenting {
     private let content = PanelContent()
     private var panel: GlancePanel?
     private var anchor: CGRect?
+    public var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
 
     public init() {}
 
@@ -104,6 +105,9 @@ public final class HUDWindowController: HUDPresenting {
     private func startSessionIfNeeded() -> HUDSession {
         if let session = content.session { return session }
         let session = HUDSession()
+        session.onCaptureSnapshot = { [weak self] path, data in
+            self?.onCaptureSnapshot?(path, data)
+        }
         session.close = { [weak self, weak session] in
             guard let self, let session, self.content.session === session else { return }
             self.dismiss()

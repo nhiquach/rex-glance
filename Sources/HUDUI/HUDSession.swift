@@ -114,7 +114,13 @@ final class HUDSession {
     @ObservationIgnored var onSubmit: (@Sendable ([SteeringNote], Bool) -> Void)?
     @ObservationIgnored var onDismiss: (@Sendable () -> Void)?
     @ObservationIgnored var onCompleteReview: (@Sendable (ReviewDecision, [SteeringNote]) -> Void)?
+    @ObservationIgnored var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     @ObservationIgnored var close: (() -> Void)?
+
+    func recordSnapshot(_ pngData: Data) {
+        guard let path = document?.resolvedPath else { return }
+        onCaptureSnapshot?(path, pngData)
+    }
 
     func load(_ message: String) {
         preparation?.cancel()
@@ -173,7 +179,7 @@ final class HUDSession {
                                                  targetLine: targetLine)
                 self.scrollRequest += 1
             }
-        case .image, .binaryTooLarge, .binaryUnsupported:
+        case .image, .webURL, .binaryTooLarge, .binaryUnsupported:
             showsPreview = false
         }
     }

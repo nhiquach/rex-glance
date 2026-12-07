@@ -16,6 +16,7 @@ public final class AppCoordinator {
     private var activeInboxID: UUID?
     private var pendingReviews: [UUID: PendingReview] = [:]
     private var inspectedImages: [String: (LoadedDocument, GlanceTarget)] = [:]
+    private var currentPresentation: (document: LoadedDocument, target: GlanceTarget)?
 
     private struct ActiveReview {
         let request: ReviewRequest
@@ -75,6 +76,21 @@ public final class AppCoordinator {
         let saved = defaults.data(forKey: Self.recentKey)
         let targets = saved.flatMap { try? JSONDecoder().decode([GlanceTarget].self, from: $0) }
         recentTargets = Array((targets ?? []).prefix(10))
+        hud.onCaptureSnapshot = { [weak self] path, pngData in
+            self?.recordSnapshot(path: path, pngData: pngData)
+        }
+    }
+
+    private func recordSnapshot(path: String, pngData: Data) {
+        if var existing = inspectedImages[path] {
+            existing.0.binaryData = pngData
+            inspectedImages[path] = existing
+            return
+        }
+        guard var current = currentPresentation, current.document.resolvedPath == path else { return }
+        current.document.binaryData = pngData
+        currentPresentation = current
+        inspectedImages[path] = (current.document, current.target)
     }
 
     public func handle(_ request: IPCRequest) async -> IPCResponse {
@@ -217,6 +233,7 @@ public final class AppCoordinator {
         activeReview = nil
         activeInboxID = nil
         inspectedImages.removeAll()
+        currentPresentation = nil
         review?.monitor?.cancel()
         if let id = review?.request.reviewID, !preserveReview {
             finishInboxItem(id, response: reviewResponse ?? Self.reviewResponse(id, decision: .dismissed))
@@ -373,6 +390,7 @@ public final class AppCoordinator {
         }
         let inspectedTarget = resolved
         remember(inspectedTarget)
+        currentPresentation = (document, inspectedTarget)
         if case .image = document.kind { inspectedImages[document.resolvedPath] = (document, inspectedTarget) }
 
         let selectCandidate: @Sendable (ExtractedCandidate) -> Void = { [weak self] candidate in
