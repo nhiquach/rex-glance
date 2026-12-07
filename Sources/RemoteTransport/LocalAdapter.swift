@@ -13,6 +13,9 @@ public struct LocalAdapter: RemoteSource {
     public func fetch(target: GlanceTarget) async throws -> LoadedDocument {
         guard canHandle(target: target) else { throw TransportError.unsupportedServer(target.server) }
         let started = DispatchTime.now()
+        if let base = target.diffBaseRef {
+            return try await fetchBranch(target, base: base, started: started)
+        }
         let selected = try await resolveLocal(target)
         let limit = selected.binaryLimit
         let absolute = URL(fileURLWithPath: (selected.path as NSString).expandingTildeInPath).standardizedFileURL
@@ -55,6 +58,91 @@ public struct LocalAdapter: RemoteSource {
         )
     }
 
+    private func fetchBranch(_ input: GlanceTarget, base: String, started: DispatchTime) async throws -> LoadedDocument {
+        try BranchDiff.validate(base)
+        var target = input
+        let explicit: FileTarget?
+        let directory: URL?
+        if let path = target.path, !path.isEmpty {
+            let selected = try await FileTarget.resolve(target)
+            explicit = selected
+            let url = URL(fileURLWithPath: (selected.path as NSString).expandingTildeInPath).standardizedFileURL
+            directory = nearestExistingDirectory(for: url)
+        } else {
+            target.pwd = await RexScreen.pwd(for: target)
+            let pwd = PathExtractor.resolve(target.pwd ?? FileManager.default.currentDirectoryPath)
+            directory = URL(fileURLWithPath: (pwd as NSString).expandingTildeInPath)
+            explicit = nil
+        }
+        let probedDir = directory?.path ?? (target.pwd ?? FileManager.default.currentDirectoryPath)
+        guard let directory, let rootLine = try await git(["rev-parse", "--show-toplevel"], directory: directory),
+              rootLine.hasSuffix("\n"), rootLine.count > 1 else {
+            throw TransportError.notAGitRepository(directory: probedDir, isRemote: false)
+        }
+        let root = String(rootLine.dropLast())
+        let repo = URL(fileURLWithPath: root)
+        guard let commit = try await git(["rev-parse", "--verify", "--quiet", base + "^{commit}"], directory: repo)?
+            .trimmingCharacters(in: .newlines), !commit.isEmpty else {
+            throw TransportError.unknownBaseRef(base)
+        }
+
+        let selected: FileTarget
+        let url: URL
+        let rel: String
+        if let explicit {
+            selected = explicit
+            url = URL(fileURLWithPath: (selected.path as NSString).expandingTildeInPath).standardizedFileURL
+            let prefix = try await checkedGit(["rev-parse", "--show-prefix"], in: directory).stdoutText
+            rel = String(prefix.dropLast()) + relativePath(of: url.path, from: directory.path)
+        } else {
+            let candidates = try await changedFiles(in: repo, commit: commit)
+            guard let first = candidates.first else { throw TransportError.noBranchChanges(base) }
+            selected = BranchDiff.select(first, from: candidates, target: target)
+            url = URL(fileURLWithPath: first.resolvedPath)
+            rel = first.rawPath
+        }
+
+        let limit = selected.binaryLimit
+        let isRegularFile = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let diff = try await branchDiff(for: rel, commit: commit, in: repo, isRegularFile: isRegularFile)
+        let file: (size: Int, data: Data?)
+        if isRegularFile {
+            file = try FileTarget.readFile(url, kindPath: url.path, maxBinaryBytes: limit)
+        } else {
+            // Deleted files and changed submodules (gitlinks) render as diff-only documents.
+            guard !diff.isEmpty else { throw TransportError.invalidPath(url.path) }
+            file = (size: 0, data: nil)
+        }
+        return selected.document(
+            resolvedPath: url.path, repoRoot: root, diff: diff, size: file.size, data: file.data,
+            maxBinaryBytes: limit, transport: kind, started: started
+        )
+    }
+
+    private func changedFiles(in repo: URL, commit: String) async throws -> [ExtractedCandidate] {
+        let changed = try await checkedGit(["diff", "--no-renames", "--name-only", "-z", commit, "--"], in: repo)
+        let untracked = try await checkedGit(["ls-files", "--others", "--exclude-standard", "-z"], in: repo)
+        return BranchDiff.candidates(changed.stdout + untracked.stdout, root: repo.path)
+    }
+
+    private func branchDiff(for path: String, commit: String, in repo: URL, isRegularFile: Bool) async throws -> String {
+        let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3"]
+        let diff = try await checkedGit(args + [commit, "--", path], in: repo).stdoutText
+        guard diff.isEmpty, isRegularFile,
+              try await !checkedGit(["ls-files", "--others", "--exclude-standard", "-z", "--", path], in: repo).stdout.isEmpty else {
+            return diff
+        }
+        // Git's no-index diff exits with status 1 when it finds changes.
+        let result = try await ProcessRunner.run(
+            "/usr/bin/git", arguments: ["--no-pager"] + args + ["--no-index", "--", "/dev/null", "./" + path],
+            workingDirectory: repo
+        )
+        guard result.exitCode <= 1 else {
+            throw ProcessRunnerError.failed(executable: "/usr/bin/git", exitCode: result.exitCode, stderr: result.stderrText)
+        }
+        return result.stdoutText
+    }
+
     private func gitDiff(for pathSpec: String, in directory: URL) async throws -> String? {
         let baseArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U5"]
         // Compare working tree against HEAD (covers both staged and unstaged edits + deletions).
@@ -71,7 +159,7 @@ public struct LocalAdapter: RemoteSource {
     private func nearestExistingDirectory(for url: URL) -> URL? {
         let files = FileManager.default
         var current = url.deletingLastPathComponent()
-        while current.path != "/" && !current.path.isEmpty {
+        while !current.path.isEmpty {
             var isDir: ObjCBool = false
             if files.fileExists(atPath: current.path, isDirectory: &isDir), isDir.boolValue {
                 return current
@@ -177,11 +265,15 @@ public struct LocalAdapter: RemoteSource {
     }
 
     private func git(_ arguments: [String], directory: URL) async throws -> String? {
-        let result = try? await ProcessRunner.checked(
+        let result = try? await checkedGit(arguments, in: directory)
+        try Task.checkCancellation()
+        return result?.stdoutText
+    }
+
+    private func checkedGit(_ arguments: [String], in directory: URL) async throws -> ProcessResult {
+        try await ProcessRunner.checked(
             "/usr/bin/git", arguments: ["--no-pager", "--literal-pathspecs"] + arguments,
             workingDirectory: directory
         )
-        try Task.checkCancellation()
-        return result?.stdoutText
     }
 }

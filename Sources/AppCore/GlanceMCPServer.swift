@@ -99,6 +99,17 @@ public struct GlanceMCPServer: Sendable {
         } catch {
             throw RPCError.invalid("Invalid argument types or values for \(name).")
         }
+        func containsNul(_ value: String?) -> Bool { value?.utf8.contains(0) == true }
+        if containsNul(input.base) || containsNul(input.pwd) || containsNul(input.path) ||
+           containsNul(input.compareBefore) || containsNul(input.server) ||
+           containsNul(input.block) || containsNul(input.session) ||
+           (input.paths?.contains(where: { $0.utf8.contains(0) }) == true) {
+            throw RPCError.invalid("String arguments must not contain NUL bytes.")
+        }
+        if let base = input.base, base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw RPCError.invalid("base must be nonempty.")
+        }
+        if input.pwd == "" { throw RPCError.invalid("pwd must be nonempty.") }
         let request: IPCRequest
         switch tool {
         case .inbox:
@@ -114,9 +125,17 @@ public struct GlanceMCPServer: Sendable {
             target = CLIArguments.makeTarget(target, path: input.path, before: input.compareBefore)
             request = IPCRequest(command: .open, target: target)
         case .review:
-            guard let paths = input.paths, !paths.isEmpty, paths.allSatisfy({ !$0.isEmpty }) else {
-                throw RPCError.invalid("paths must contain at least one nonempty path.")
+            if let suppliedPaths = input.paths {
+                if suppliedPaths.isEmpty {
+                    throw RPCError.invalid("paths must not be empty; omit paths to review all files changed against base.")
+                }
+                if suppliedPaths.contains(where: \.isEmpty) {
+                    throw RPCError.invalid("paths entries must be nonempty.")
+                }
+            } else if input.base == nil {
+                throw RPCError.invalid("Provide at least one nonempty path or a base ref.")
             }
+            let paths = input.paths ?? []
             if let before = input.compareBefore, before.isEmpty || paths.count != 1 {
                 throw RPCError.invalid("compare_before requires exactly one after path and a nonempty before path.")
             }
@@ -132,7 +151,10 @@ public struct GlanceMCPServer: Sendable {
             let actions = input.actions ?? [.approve, .requestChanges]
             guard !actions.isEmpty else { throw RPCError.invalid("actions must contain at least one review action.") }
             let target = input.targetWithEnvironmentDefaults
-            let targets = paths.map { CLIArguments.makeTarget(target, path: $0, before: input.compareBefore, callouts: callouts) }
+            let reviewPaths = paths.isEmpty ? [nil] : paths.map(Optional.some)
+            let targets = reviewPaths.map {
+                CLIArguments.makeTarget(target, path: $0, before: input.compareBefore, callouts: callouts)
+            }
             let review = ReviewRequest(
                 targets: targets, question: input.question, actions: actions, wait: input.wait ?? true,
                 timeoutSeconds: input.timeoutSeconds
@@ -194,6 +216,8 @@ public struct GlanceMCPServer: Sendable {
         var actions: [ReviewAction]?
         var callouts: [String]?
         var compareBefore: String?
+        var base: String?
+        var pwd: String?
         var server: String?
         var block: String?
         var session: String?
@@ -204,7 +228,8 @@ public struct GlanceMCPServer: Sendable {
             var environment = ProcessInfo.processInfo.environment
             environment["PWD"] = environment["PWD"] ?? FileManager.default.currentDirectoryPath
             return CLIArguments.withEnvironmentDefaults(
-                GlanceTarget(server: server, blockID: block, sessionID: session), environment: environment
+                GlanceTarget(server: server, blockID: block, sessionID: session, pwd: pwd, diffBaseRef: base),
+                environment: environment
             )
         }
     }
@@ -215,14 +240,24 @@ public struct GlanceMCPServer: Sendable {
         case inbox = "glance_inbox_list"
 
         var properties: [String: [String: Any]] {
-            let string = ["type": "string"]
+            let string: [String: Any] = ["type": "string"]
+            let nonEmptyString: [String: Any] = ["type": "string", "minLength": 1]
             let strings: [String: Any] = ["type": "array", "items": string]
             var properties: [String: [String: Any]] = [
-                "server": string, "block": string, "session": string, "compare_before": string,
+                "server": string, "block": string, "session": string,
+                "pwd": [
+                    "type": "string", "minLength": 1,
+                    "description": "Working directory used to resolve relative paths or locate the Git repository (local path, or remote path when server is set)",
+                ],
+                "compare_before": nonEmptyString,
+                "base": [
+                    "type": "string", "minLength": 1,
+                    "description": "Git base ref to compare the working tree against (e.g. main, origin/main, HEAD~3)",
+                ],
             ]
             switch self {
             case .review:
-                properties["paths"] = ["type": "array", "items": string, "minItems": 1]
+                properties["paths"] = ["type": "array", "items": nonEmptyString, "minItems": 1]
                 properties["question"] = string
                 properties["actions"] = [
                     "type": "array", "items": ["type": "string", "enum": ["approve", "request-changes"]], "minItems": 1,
@@ -231,7 +266,7 @@ public struct GlanceMCPServer: Sendable {
                 properties["wait"] = ["type": "boolean", "default": true]
                 properties["timeout_seconds"] = ["type": "number", "exclusiveMinimum": 0]
             case .preview:
-                properties["path"] = string
+                properties["path"] = nonEmptyString
                 properties["line"] = ["type": "integer", "minimum": 1]
                 properties["mode"] = ["type": "string", "enum": ["auto", "diff", "file", "asset"]]
             case .inbox:
@@ -248,7 +283,7 @@ public struct GlanceMCPServer: Sendable {
             case .inbox: description = "List waiting review and agent status items."
             }
             var schema: [String: Any] = ["type": "object", "properties": properties, "additionalProperties": false]
-            if self == .review { schema["required"] = ["paths"] }
+            if self == .review { schema["anyOf"] = [["required": ["paths"]], ["required": ["base"]]] }
             return ["name": rawValue, "description": description, "inputSchema": schema]
         }
     }

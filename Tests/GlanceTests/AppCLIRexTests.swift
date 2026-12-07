@@ -1,9 +1,44 @@
 import AppCore
 import Foundation
 import GlanceCore
+import RemoteTransport
 
 enum AppCLIRexTests {
     static func register(_ runner: TestRunner) {
+        runner.test("app", "CLI accepts base refs for open, review and url") {
+            try expectEqual(
+                try CLIArguments.parse(["open", "--base", "main"], environment: ["PWD": "/repo"]),
+                .request(.open, target: .init(pwd: "/repo", diffBaseRef: "main"), json: false, launch: true)
+            )
+            try expectEqual(
+                try CLIArguments.parse(["url", "--base", "origin/main"], environment: [:]),
+                .url(.init(diffBaseRef: "origin/main"))
+            )
+            for paths in [[], ["a.swift:7", "b.swift"]] {
+                let parsed = try CLIArguments.parse(["review", "--base", "HEAD~2", "--wait", "--json"] + paths, environment: [:])
+                guard case let .review(review, json, _) = parsed else {
+                    throw AssertionFailure(message: "Expected a review", file: #filePath, line: #line)
+                }
+                try expect(json && review.wait)
+                try expectEqual(review.targets.map(\.path), paths.isEmpty ? [nil] : ["a.swift", "b.swift"])
+                try expectEqual(review.targets.map(\.diffBaseRef), paths.isEmpty ? ["HEAD~2"] : ["HEAD~2", "HEAD~2"])
+            }
+            for command in ["open", "review", "url"] {
+                for suffix in [[], [""], ["   "], ["--help"]] {
+                    do {
+                        _ = try CLIArguments.parse([command, "--base"] + suffix, environment: [:])
+                        throw AssertionFailure(message: "Accepted a missing base", file: #filePath, line: #line)
+                    } catch let error as CLIArguments.UsageError {
+                        try expectEqual(error.message, "Missing value for --base.")
+                    }
+                }
+            }
+        }
+
+        runner.test("app", "Waiting branch review keeps the base and candidates while switching files") {
+            try await branchReviewFlow()
+        }
+
         runner.test("app", "CLI open parses location and environment") {
             let arguments = ["open", "src/file.swift:42:8", "--mode", "diff", "--clipboard", "--json"]
             let actual = try CLIArguments.parse(arguments, environment: ["REX_BLOCK": "pane", "PWD": "/workspace"])
@@ -408,6 +443,31 @@ enum AppCLIRexTests {
     }
 
     @MainActor
+    private static func branchReviewFlow() async throws {
+        let environment = TestEnvironment()
+        let coordinator = environment.coordinator()
+        defer { coordinator.close() }
+        let review = ReviewRequest(targets: [.init(diffBaseRef: "main")], question: "Ready to merge?")
+        let pending = Task { await coordinator.handle(.init(command: .review, review: review)) }
+        try await waitUntil { environment.hud.reviewContext?.reviewID == review.reviewID }
+        let candidates = try require(environment.hud.documents.first?.candidates)
+        try expectEqual(candidates, [TestSource.first, TestSource.second])
+        for candidate in [TestSource.second, TestSource.first] {
+            let previousCount = environment.hud.documents.count
+            environment.hud.select?(candidate)
+            try await waitUntil { environment.hud.documents.count == previousCount + 1 }
+            let request = await environment.source.requests.last
+            try expectEqual(request?.diffBaseRef, "main")
+            try expectEqual(request?.path, candidate.resolvedPath)
+            try expectEqual(request?.mode, .diff)
+            try expectEqual(environment.hud.documents.last?.candidates, candidates)
+            try expectEqual(environment.hud.reviewContext?.question, "Ready to merge?")
+        }
+        environment.hud.decide(.approved)
+        try expectEqual(await pending.value.reviewResult, ReviewResult(reviewID: review.reviewID, decision: .approved))
+    }
+
+    @MainActor
     private static func reviewDismissals() async throws {
         let environment = TestEnvironment()
         let coordinator = environment.coordinator()
@@ -563,12 +623,14 @@ enum AppCLIRexTests {
                 try expectEqual(review.targets.first?.compareBeforePath, "before.png")
                 try expectEqual(review.targets.first?.callouts.first?.severity, .warning)
                 try expectEqual(review.targets.first?.sessionID, "session")
+                try expectEqual(review.targets.first?.diffBaseRef, "main")
                 return IPCResponse(ok: true, reviewResult: ReviewResult(reviewID: review.reviewID, decision: .approved))
             case .open:
                 try expectEqual(request.target?.path, "file.swift")
                 try expectEqual(request.target?.line, 12)
                 try expectEqual(request.target?.mode, .diff)
                 try expectEqual(request.target?.blockID, "block")
+                try expectEqual(request.target?.diffBaseRef, "main")
                 return IPCResponse(ok: true, message: "HUD summoned")
             case .inbox:
                 return IPCResponse(ok: true, inboxItems: [item])
@@ -604,9 +666,20 @@ enum AppCLIRexTests {
         try expectEqual(definitions.compactMap { $0["name"] as? String }, [
             "glance_request_review", "glance_show_preview", "glance_inbox_list",
         ])
-        let review = try content(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"glance_request_review","arguments":{"paths":["after.png"],"question":"Ready?","actions":["request-changes"],"callouts":["4:warn:Check"],"compare_before":"before.png","session":"session","timeout_seconds":2.5}}}"#)
+        for definition in definitions.prefix(2) {
+            let schema = try require(definition["inputSchema"] as? [String: Any])
+            let properties = try require(schema["properties"] as? [String: [String: Any]])
+            try expectEqual(properties["base"]?["type"] as? String, "string")
+            try expectEqual(properties["base"]?["minLength"] as? Int, 1)
+            try expectEqual(properties["pwd"]?["minLength"] as? Int, 1)
+        }
+        let reviewSchema = try require(definitions[0]["inputSchema"] as? [String: Any])
+        let reviewProps = try require(reviewSchema["properties"] as? [String: [String: Any]])
+        let pathsItems = try require(reviewProps["paths"]?["items"] as? [String: Any])
+        try expectEqual(pathsItems["minLength"] as? Int, 1)
+        let review = try content(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"glance_request_review","arguments":{"paths":["after.png"],"question":"Ready?","actions":["request-changes"],"callouts":["4:warn:Check"],"compare_before":"before.png","session":"session","timeout_seconds":2.5,"base":"main"}}}"#)
         try expectEqual(try JSONDecoder().decode(ReviewResult.self, from: Data(review.utf8)).decision, .approved)
-        let preview = try content(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"glance_show_preview","arguments":{"path":"file.swift","line":12,"mode":"diff","block":"block"}}}"#)
+        let preview = try content(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"glance_show_preview","arguments":{"path":"file.swift","line":12,"mode":"diff","block":"block","base":"main"}}}"#)
         try expectEqual(preview, "HUD summoned")
         let inbox = try content(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"glance_inbox_list"}}"#)
         try expectEqual(try JSONDecoder().decode([InboxItem].self, from: Data(inbox.utf8)), [item])
@@ -614,6 +687,29 @@ enum AppCLIRexTests {
         try expectEqual((unknown["error"] as? [String: Any])?["code"] as? Int, -32602)
         let invalid = try rpc("{")
         try expectEqual((invalid["error"] as? [String: Any])?["code"] as? Int, -32700)
+
+        let branch = GlanceMCPServer { request in
+            try expectEqual(request.command, .review)
+            let targets = try require(request.review?.targets)
+            try expectEqual(targets.count, 1)
+            try expectEqual(targets.first?.path, nil)
+            try expectEqual(targets.first?.diffBaseRef, "main")
+            try expectEqual(targets.first?.pwd, "/repo/feature")
+            return IPCResponse(ok: true)
+        }
+        let branchResponse = try require(branch.response(to: #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"glance_request_review","arguments":{"base":"main","pwd":"/repo/feature","wait":false}}}"#))
+        let branchObject = try require(JSONSerialization.jsonObject(with: Data(branchResponse.utf8)) as? [String: Any])
+        try expectEqual((branchObject["result"] as? [String: Any])?["isError"] as? Bool, false)
+
+        let emptyPathsWithBase = try rpc(#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"glance_request_review","arguments":{"base":"main","paths":[]}}}"#)
+        try expectEqual((emptyPathsWithBase["error"] as? [String: Any])?["code"] as? Int, -32602)
+        try expect(((emptyPathsWithBase["error"] as? [String: Any])?["message"] as? String)?.contains("omit paths") == true)
+
+        let blankBase = try rpc(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"glance_request_review","arguments":{"base":"   "}}}"#)
+        try expectEqual((blankBase["error"] as? [String: Any])?["code"] as? Int, -32602)
+
+        let nulPwd = try rpc(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"glance_show_preview","arguments":{"path":"file.swift","pwd":"/repo\u0000bad"}}}"#)
+        try expectEqual((nulPwd["error"] as? [String: Any])?["code"] as? Int, -32602)
     }
 
     private static func require<T>(_ value: T?, line: UInt = #line) throws -> T {
@@ -629,7 +725,10 @@ enum AppCLIRexTests {
             struct EmptyErr: EmptyPaneError { var isEmptyPane: Bool { true } }
             let kind: TransportKind = .local
             func canHandle(target: GlanceTarget) -> Bool { true }
-            func fetch(target: GlanceTarget) async throws -> LoadedDocument { throw EmptyErr() }
+            func fetch(target: GlanceTarget) async throws -> LoadedDocument {
+                if let base = target.diffBaseRef { throw TransportError.noBranchChanges(base) }
+                throw EmptyErr()
+            }
         }
         let hud = TestHUD()
         let defaults = UserDefaults(suiteName: "RexGlanceTests.\(UUID())")!
@@ -643,6 +742,73 @@ enum AppCLIRexTests {
         coordinator.open(GlanceTarget(blockID: "empty-pane"))
         try await waitUntil { hud.events.contains("empty") || hud.events.contains("error") }
         try expectEqual(hud.events, ["loading", "empty"])
+        let review = ReviewRequest(targets: [.init(diffBaseRef: "main")])
+        let response = await coordinator.handle(.init(command: .review, review: review))
+        try expectEqual(response.reviewResult?.decision, .dismissed)
+        try expectEqual(hud.emptyTitle, "No changes compared to main")
+        try expectEqual(hud.events.last, "empty")
+        coordinator.close()
+
+        // A clean branch review must advance to a waiting review queued behind it instead of stalling the inbox.
+        final class SequencedBranchSource: RemoteSource, @unchecked Sendable {
+            let kind: TransportKind = .local
+            private let lock = NSLock()
+            private var releaseFirst: CheckedContinuation<Void, Never>?
+            private var firstStarted = false
+            private var fetchedSecond = false
+
+            func canHandle(target: GlanceTarget) -> Bool { true }
+            func isFirstStarted() -> Bool { lock.withLock { firstStarted } }
+            func didFetchSecond() -> Bool { lock.withLock { fetchedSecond } }
+            func resumeFirst() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    let c = releaseFirst
+                    releaseFirst = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func fetch(target: GlanceTarget) async throws -> LoadedDocument {
+                if target.diffBaseRef == "clean-main" {
+                    await withCheckedContinuation { cont in
+                        lock.withLock {
+                            firstStarted = true
+                            releaseFirst = cont
+                        }
+                    }
+                    throw TransportError.noBranchChanges("clean-main")
+                }
+                lock.withLock { fetchedSecond = true }
+                return LoadedDocument(
+                    target: target, displayPath: "second.swift", resolvedPath: "/repo/second.swift",
+                    kind: .code(language: "swift"), textContent: "let ok = true\n", transportUsed: .local
+                )
+            }
+        }
+        let queuedHUD = TestHUD()
+        let sequencedSource = SequencedBranchSource()
+        let queuedCoordinator = AppCoordinator(
+            source: sequencedSource,
+            hud: queuedHUD,
+            injector: TestInjector(hud: queuedHUD),
+            defaults: UserDefaults(suiteName: "RexGlanceTests.\(UUID())")!,
+            anchor: { nil }
+        )
+        let firstReview = ReviewRequest(targets: [.init(diffBaseRef: "clean-main")], wait: true)
+        let secondReview = ReviewRequest(targets: [.init(path: "/repo/second.swift")], question: "Second review", wait: true)
+        let firstTask = Task { await queuedCoordinator.handle(.init(command: .review, review: firstReview)) }
+        try await waitUntil { sequencedSource.isFirstStarted() }
+        let secondTask = Task { await queuedCoordinator.handle(.init(command: .review, review: secondReview)) }
+        try await waitUntil { queuedCoordinator.inbox.count == 2 }
+        sequencedSource.resumeFirst()
+        let firstResult = await firstTask.value
+        try expectEqual(firstResult.reviewResult?.decision, .dismissed)
+        try await waitUntil { sequencedSource.didFetchSecond() && queuedHUD.documents.last?.displayPath == "second.swift" }
+        queuedHUD.decide(.approved)
+        let secondResult = await secondTask.value
+        try expectEqual(secondResult.reviewResult?.decision, .approved)
+        queuedCoordinator.close()
     }
 
     @MainActor
@@ -695,6 +861,7 @@ private actor TestSource: RemoteSource {
         var resolved = target
         resolved.path = target.path ?? Self.first.resolvedPath
         resolved.line = target.line ?? (target.path == nil ? Self.first.line : nil)
+        if target.path == nil, target.diffBaseRef != nil, target.mode == .auto { resolved.mode = .diff }
         let candidates = target.path == nil ? [Self.first, Self.second] : []
         let path = resolved.path!
         return LoadedDocument(
@@ -710,6 +877,7 @@ private final class TestHUD: HUDPresenting {
     private(set) var events: [String] = []
     private(set) var documents: [LoadedDocument] = []
     private(set) var frame: CGRect?
+    private(set) var emptyTitle: String?
     private(set) var isVisible = false
     private(set) var select: (@Sendable (ExtractedCandidate) -> Void)?
     private(set) var reviewContext: ReviewContext?
@@ -725,6 +893,7 @@ private final class TestHUD: HUDPresenting {
 
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?) {
         frame = anchorFrame
+        emptyTitle = title
         isVisible = true
         events.append("empty")
     }

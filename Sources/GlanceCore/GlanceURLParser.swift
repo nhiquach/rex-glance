@@ -13,6 +13,15 @@ public enum GlanceURLParser {
         let literalPath = ["1", "true"].contains(query("literal")?.lowercased() ?? "")
         let path = query("path")
         let location = literalPath ? nil : path.map(splitLocation)
+        let baseRef: String?
+        if let baseItem = components.queryItems?.first(where: { $0.name == "base" }) {
+            guard let value = baseItem.value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            baseRef = value
+        } else {
+            baseRef = nil
+        }
         return GlanceTarget(
             server: query("server"),
             blockID: query("block"),
@@ -24,7 +33,8 @@ public enum GlanceURLParser {
             mode: query("mode").flatMap(TargetMode.init(rawValue:)) ?? .auto,
             fallbackClipboard: ["1", "true", "yes"].contains(query("clipboard")?.lowercased() ?? ""),
             literalPath: literalPath,
-            compareBeforePath: query("before")
+            compareBeforePath: query("before"),
+            diffBaseRef: baseRef
         )
     }
 
@@ -39,7 +49,7 @@ public enum GlanceURLParser {
             ("mode", target.mode == .auto ? nil : target.mode.rawValue),
             ("clipboard", target.fallbackClipboard ? "1" : nil),
             ("literal", target.literalPath ? "1" : nil),
-            ("before", target.compareBeforePath)
+            ("before", target.compareBeforePath), ("base", target.diffBaseRef)
         ]
         let items = values.compactMap { name, value in value.map { URLQueryItem(name: name, value: $0) } }
         if !items.isEmpty { components.queryItems = items }

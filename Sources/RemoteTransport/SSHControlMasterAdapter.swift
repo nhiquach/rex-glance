@@ -24,6 +24,16 @@ public struct SSHControlMasterAdapter: RemoteSource {
         let started = DispatchTime.now()
         try FileManager.default.createDirectory(at: GlanceConstants.cacheDirectory, withIntermediateDirectories: true)
 
+        if let base = target.diffBaseRef {
+            try BranchDiff.validate(base)
+        }
+        if target.diffBaseRef != nil, target.path?.isEmpty != false {
+            var target = target
+            target.pwd = await RexScreen.pwd(for: target)
+            let selected = FileTarget(target: target, displayPath: "", path: "", candidates: [])
+            return try await fetchResolved(selected, destination: destination, started: started)
+        }
+
         if let path = target.path, !path.isEmpty {
             let selected = try await FileTarget.resolve(target)
             return try await fetchResolved(selected, destination: destination, started: started)
@@ -168,9 +178,43 @@ public struct SSHControlMasterAdapter: RemoteSource {
     ) async throws -> LoadedDocument {
         let limit = selected.binaryLimit
         let marker = "GLANCE-\(UUID().uuidString)-FRAME"
-        let script = Self.script(path: selected.path, marker: marker, maxBytes: limit)
+        let script = try Self.script(
+            path: selected.path, marker: marker, maxBytes: limit,
+            baseRef: selected.target.diffBaseRef, pwd: selected.target.pwd
+        )
         let result = try await runSSH(script: script, destination: destination)
-        let frame = try Self.decode(result.stdout, marker: marker, maxBytes: limit)
+        var selected = selected
+        var output = result.stdout
+        var changedPaths: Data?
+        if let base = selected.target.diffBaseRef {
+            let delimiter = Data(marker.utf8)
+            let notRepoPrefix = Data("\(marker)not-a-git-repo\(marker)".utf8)
+            if output.starts(with: notRepoPrefix), output.count >= notRepoPrefix.count + delimiter.count,
+               output.suffix(delimiter.count) == delimiter {
+                let dirData = output.subdata(in: notRepoPrefix.count..<(output.count - delimiter.count))
+                let directory = String(decoding: dirData, as: UTF8.self)
+                throw TransportError.notAGitRepository(directory: directory, isRemote: true)
+            }
+            if output == Data("\(marker)unknown-base\(marker)".utf8) { throw TransportError.unknownBaseRef(base) }
+            if output == Data("\(marker)no-changes\(marker)".utf8) { throw TransportError.noBranchChanges(base) }
+            if selected.path.isEmpty {
+                guard output.starts(with: delimiter),
+                      let end = output.range(of: delimiter, in: delimiter.count..<output.count) else {
+                    throw TransportError.invalidRemoteResponse
+                }
+                changedPaths = output.subdata(in: delimiter.count..<end.lowerBound)
+                output = output.subdata(in: end.upperBound..<output.count)
+            }
+        }
+        let frame = try Self.decode(output, marker: marker, maxBytes: limit)
+        if let changedPaths {
+            guard let root = frame.root else { throw TransportError.invalidRemoteResponse }
+            let candidates = BranchDiff.candidates(changedPaths, root: root)
+            guard let first = candidates.first, first.resolvedPath == frame.path else {
+                throw TransportError.invalidRemoteResponse
+            }
+            selected = BranchDiff.select(first, from: candidates, target: selected.target)
+        }
         return selected.document(
             resolvedPath: frame.path, repoRoot: frame.root, diff: frame.diff,
             size: frame.size, data: frame.data, maxBinaryBytes: limit, transport: kind, started: started
@@ -240,15 +284,33 @@ public struct SSHControlMasterAdapter: RemoteSource {
         return lines.joined(separator: "\n")
     }
 
-    private static func script(path: String, marker: String, maxBytes: Int) -> String {
-        let remotePath = remotePathExpression(path)
-        let checkOversized = FileTarget.isImage(path: path) ? "oversized=1" : """
+    package static func script(
+        path: String, marker: String, maxBytes: Int, baseRef: String? = nil, pwd: String? = nil
+    ) throws -> String {
+        let probeBinary = """
         bad_bytes=$(head -c \(FileTarget.binaryProbeBytes) "$file" | LC_ALL=C tr -cd '\\000\\376\\377' | wc -c)
         if [ "$bad_bytes" -gt 0 ]; then oversized=1; fi
         """
-        return """
-        path=\(remotePath)
-        separator=\(shellQuote(marker))
+        let checkOversized: String
+        if path.isEmpty {
+            checkOversized = """
+            case "$(printf '%s' "${name##*.}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+                png|jpg|jpeg|webp|svg|gif|bmp|tiff|ico|heic|avif) oversized=1 ;;
+                *) \(probeBinary) ;;
+            esac
+            """
+        } else {
+            checkOversized = FileTarget.isImage(path: path) ? "oversized=1" : probeBinary
+        }
+        let resolveDeletedPath = baseRef == nil ? "" : """
+        if [ -n "$root" ]; then
+            prefix_raw=$(git -C "$probe" rev-parse --show-prefix && printf X) || exit 1
+            prefix=${prefix_raw%"${nl}X"}
+            canonical="${root%/}/$prefix${path#"${probe%/}"/}"
+        fi
+        """
+        let resolvePath = """
+        path=\(remotePathExpression(path))
         directory=${path%/*}
         [ -n "$directory" ] || directory=/
         name=${path##*/}
@@ -256,7 +318,9 @@ public struct SSHControlMasterAdapter: RemoteSource {
             cd -P "$directory" || exit 1
             file=./$name
             canonical="${PWD%/}/$name"
-            root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+            probe_dir=$PWD
+            root_raw=$(git rev-parse --show-toplevel 2>/dev/null && printf X) || root_raw=
+            root=${root_raw%"${nl}X"}
         else
             file=$path
             canonical=$path
@@ -264,8 +328,71 @@ public struct SSHControlMasterAdapter: RemoteSource {
             while [ -n "$probe" ] && [ "$probe" != "/" ] && [ ! -d "$probe" ]; do
                 probe=${probe%/*}
             done
-            root=$(git -C "${probe:-/}" rev-parse --show-toplevel 2>/dev/null) || root=
+            probe=${probe:-/}
+            probe_dir=$probe
+            root_raw=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null && printf X) || root_raw=
+            root=${root_raw%"${nl}X"}
+            \(resolveDeletedPath)
         fi
+        """
+        let verifyBase: String
+        let discovery: String
+        let branchDiff: String
+        if let baseRef {
+            try BranchDiff.validate(baseRef)
+            verifyBase = """
+            base=\(shellQuote(baseRef))
+            if [ -z "$root" ]; then
+                printf '%snot-a-git-repo%s%s%s' "$separator" "$separator" "$probe_dir" "$separator"
+                exit 0
+            fi
+            if ! base=$(git -C "$root" rev-parse --verify --quiet "$base^{commit}"); then
+                printf '%sunknown-base%s' "$separator" "$separator"
+                exit 0
+            fi
+            """
+            let directory = pwd.map { remotePathExpression(PathExtractor.resolve($0)) } ?? "\"$PWD\""
+            discovery = """
+            probe_dir=\(directory)
+            root_raw=$(git -C "$probe_dir" rev-parse --show-toplevel 2>/dev/null && printf X) || root_raw=
+            root=${root_raw%"${nl}X"}
+            \(verifyBase)
+            set -o pipefail
+            {
+                git -C "$root" diff --no-renames --name-only -z "$base" -- &&
+                    git -C "$root" ls-files --others --exclude-standard -z
+            } | {
+                if ! IFS= read -r -d '' rel; then
+                    printf '%sno-changes%s' "$separator" "$separator"
+                    exit 0
+                fi
+                printf '%s%s\\0' "$separator" "$rel"
+                cat
+                printf '%s' "$separator"
+                canonical="${root%/}/$rel"
+                path=$canonical
+                file=$canonical
+                name=${rel##*/}
+            """
+            branchDiff = """
+            rel=${canonical#"$root"/}
+            diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color --unified=3 "$base" -- "$rel") || exit 1
+            if [ -z "$diff_out" ] && [ -f "$file" ] &&
+                [ -n "$(git -C "$root" --literal-pathspecs ls-files --others --exclude-standard -- "$rel")" ]; then
+                diff_out=$(git -C "$root" --no-pager diff --no-ext-diff --no-textconv --no-color --unified=3 --no-index -- /dev/null "./$rel") || [ "$?" -eq 1 ] || exit 1
+            fi
+            """
+        } else {
+            verifyBase = ""
+            discovery = ""
+            branchDiff = ""
+        }
+        let discoversPaths = baseRef != nil && path.isEmpty
+        let script = """
+        separator=\(shellQuote(marker))
+        nl='
+        '
+        \(discoversPaths ? discovery : resolvePath + "\n" + verifyBase)
         if [ -f "$file" ] && [ -r "$file" ]; then
             size=$(wc -c < "$file") || exit 1
             oversized=0
@@ -274,6 +401,7 @@ public struct SSHControlMasterAdapter: RemoteSource {
             fi
             printf '%s%s%s%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$size"
             printf '%s%s%s' "$separator" "$oversized" "$separator"
+            \(baseRef != nil ? branchDiff + "\nprintf '%s' \"$diff_out\"" : """
             if [ "$oversized" -eq 0 ] && [ -n "$root" ]; then
                 diff_out=$(git --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$file" 2>/dev/null)
                 if [ -z "$diff_out" ]; then
@@ -284,19 +412,24 @@ public struct SSHControlMasterAdapter: RemoteSource {
                 fi
                 printf '%s' "$diff_out"
             fi
+            """)
             printf '%s' "$separator"
             if [ "$oversized" -eq 0 ]; then cat "$file"; fi
         elif [ -n "$root" ]; then
+            \(baseRef != nil ? branchDiff : """
             rel=$canonical
             case "$canonical" in "$root"/*) rel=${canonical#"$root"/} ;; esac
             diff_out=$(git -C "$root" --no-pager --literal-pathspecs diff --no-ext-diff --no-textconv --no-color -U5 HEAD -- "$rel" 2>/dev/null)
+            """)
             [ -n "$diff_out" ] || { printf 'Cannot read %s\\n' "$path" >&2; exit 1; }
-            printf '%s%s%s%s%s0%s0%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$separator" "$separator" "$diff_out" "$separator"
+            printf '%s%s%s%s%s0%s\(baseRef == nil ? "0" : "deleted")%s%s%s' "$separator" "$canonical" "$separator" "$root" "$separator" "$separator" "$separator" "$diff_out" "$separator"
         else
             printf 'Cannot read %s\\n' "$path" >&2
             exit 1
         fi
         """
+        // Bash's NUL-delimited read keeps every valid filename intact while selecting the first path.
+        return discoversPaths ? "bash -c " + shellQuote(script + "\n}") : script
     }
 
     private struct Frame {
@@ -326,13 +459,13 @@ public struct SSHControlMasterAdapter: RemoteSource {
         guard let size = Int(try field().trimmingCharacters(in: .whitespacesAndNewlines)), size >= 0 else {
             throw TransportError.invalidRemoteResponse
         }
-        let oversized = try field()
-        guard oversized == "0" || (oversized == "1" && size > maxBytes) else {
+        let transfer = try field()
+        guard transfer == "0" || (transfer == "1" && size > maxBytes) || (transfer == "deleted" && size == 0) else {
             throw TransportError.invalidRemoteResponse
         }
         let diff = try field()
-        let tooLarge = oversized == "1"
-        guard remaining.count == (tooLarge ? 0 : size) else { throw TransportError.invalidRemoteResponse }
-        return Frame(path: path, root: root.isEmpty ? nil : root, size: size, diff: diff, data: tooLarge ? nil : Data(remaining))
+        let hasData = transfer == "0"
+        guard remaining.count == (hasData ? size : 0) else { throw TransportError.invalidRemoteResponse }
+        return Frame(path: path, root: root.isEmpty ? nil : root, size: size, diff: diff, data: hasData ? Data(remaining) : nil)
     }
 }

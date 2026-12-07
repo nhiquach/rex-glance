@@ -9,6 +9,9 @@ public struct ScreenContext: Sendable, Equatable {
 public enum TransportError: LocalizedError, EmptyPaneError {
     case unsupportedServer(String?)
     case missingPath
+    case noBranchChanges(String)
+    case notAGitRepository(directory: String, isRemote: Bool)
+    case unknownBaseRef(String)
     case invalidPath(String)
     case invalidRemoteResponse
     case rexNotFound
@@ -16,14 +19,23 @@ public enum TransportError: LocalizedError, EmptyPaneError {
     case fallbackFailed(ssh: String, rex: String)
 
     public var isEmptyPane: Bool {
-        if case .missingPath = self { return true }
-        return false
+        switch self {
+        case .missingPath, .noBranchChanges: return true
+        default: return false
+        }
     }
 
     public var errorDescription: String? {
         switch self {
         case let .unsupportedServer(server): return "Unsupported server: \(server ?? "local")"
         case .missingPath: return "No file path found in the target or terminal capture"
+        case let .noBranchChanges(base): return "No changes compared to \(base)"
+        case let .notAGitRepository(directory, isRemote):
+            let hint = isRemote
+                ? "Pass --pwd <remote-repo-dir> or run from a Rex pane inside the repository."
+                : "Pass --pwd <repo-dir> or run inside a Git repository."
+            return "Not inside a Git repository (probed '\(directory)'). \(hint)"
+        case let .unknownBaseRef(base): return "Unknown git base ref '\(base)'"
         case let .invalidPath(path): return "Cannot read file: \(path)"
         case .invalidRemoteResponse: return "SSH returned an incomplete or invalid file response"
         case .rexNotFound: return "Could not find the rex executable"
@@ -71,6 +83,9 @@ public struct TransportRouter: RemoteSource {
     }
 
     private func fetchPrimary(target: GlanceTarget) async throws -> LoadedDocument {
+        if let base = target.diffBaseRef {
+            try BranchDiff.validate(base)
+        }
         if local.canHandle(target: target) {
             return try await local.fetch(target: target)
         }
@@ -80,6 +95,8 @@ public struct TransportRouter: RemoteSource {
             } catch {
                 try Task.checkCancellation()
                 if let empty = error as? EmptyPaneError, empty.isEmptyPane { throw error }
+                // Rex's file transport cannot return a base-relative diff.
+                if target.diffBaseRef != nil { throw error }
                 guard rex.canHandle(target: target) else { throw error }
                 let sshError = error.localizedDescription
                 do {
@@ -90,7 +107,7 @@ public struct TransportRouter: RemoteSource {
                 }
             }
         }
-        if rex.canHandle(target: target) {
+        if target.diffBaseRef == nil, rex.canHandle(target: target) {
             return try await rex.fetch(target: target)
         }
         throw TransportError.unsupportedServer(target.server)
@@ -98,6 +115,32 @@ public struct TransportRouter: RemoteSource {
 
     public func resolveScreenContext(target: GlanceTarget) async throws -> ScreenContext {
         try await RexScreen.context(for: target)
+    }
+}
+
+enum BranchDiff {
+    static func validate(_ ref: String) throws {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !ref.hasPrefix("-"), !ref.utf8.contains(0), !ref.contains(where: \.isNewline) else {
+            throw TransportError.unknownBaseRef(ref)
+        }
+    }
+
+    static func candidates(_ paths: Data, root: String) -> [ExtractedCandidate] {
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        var seen: Set<String> = []
+        return paths.split(separator: 0).compactMap { bytes in
+            guard let path = String(bytes: bytes, encoding: .utf8), seen.insert(path).inserted else { return nil }
+            return ExtractedCandidate(rawPath: path, resolvedPath: prefix + path, sourceHint: "git diff", score: 50)
+        }
+    }
+
+    static func select(_ candidate: ExtractedCandidate, from candidates: [ExtractedCandidate], target: GlanceTarget) -> FileTarget {
+        var target = target
+        target.path = candidate.resolvedPath
+        target.literalPath = true
+        if target.mode == .auto { target.mode = .diff }
+        return FileTarget(target: target, displayPath: candidate.rawPath, path: candidate.resolvedPath, candidates: candidates)
     }
 }
 
@@ -202,7 +245,9 @@ struct FileTarget {
             target.column = target.column ?? candidate.column
         }
         try Task.checkCancellation()
-        guard !displayPath.utf8.contains(0) else { throw TransportError.invalidPath(displayPath) }
+        guard !displayPath.utf8.contains(0), target.pwd?.utf8.contains(0) != true else {
+            throw TransportError.invalidPath(displayPath)
+        }
         return FileTarget(
             target: target, displayPath: displayPath,
             path: PathExtractor.resolve(displayPath, pwd: target.pwd),

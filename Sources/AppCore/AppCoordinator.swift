@@ -1,5 +1,6 @@
 import Foundation
 import GlanceCore
+import RemoteTransport
 
 @MainActor
 public final class AppCoordinator {
@@ -327,9 +328,25 @@ public final class AppCoordinator {
                 self.present(document, target: target, frame: frame, session: session)
             } catch {
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
+                if let transportError = error as? TransportError, case .noBranchChanges = transportError {
+                    if self.activeReview != nil {
+                        self.endSession()
+                        self.hud.dismiss()
+                        if !self.inbox.items.isEmpty {
+                            self.advanceInbox()
+                            return
+                        }
+                    }
+                    self.hud.showEmpty(title: error.localizedDescription, detail: "Press Esc to close.", anchorFrame: frame)
+                    return
+                }
                 if self.activeReview != nil {
                     self.endSession(reviewResponse: IPCResponse(ok: false, message: error.localizedDescription))
                     self.hud.dismiss()
+                    if !self.inbox.items.isEmpty {
+                        self.advanceInbox()
+                        return
+                    }
                 }
                 if let empty = error as? EmptyPaneError, empty.isEmptyPane {
                     self.hud.showEmpty(
@@ -349,6 +366,11 @@ public final class AppCoordinator {
         resolved.path = document.resolvedPath
         resolved.line = document.target.line ?? target.line
         resolved.column = document.target.column ?? target.column
+        if let base = target.diffBaseRef, !base.isEmpty {
+            resolved.pwd = document.target.pwd ?? target.pwd
+            resolved.mode = document.target.mode
+            resolved.literalPath = document.target.literalPath
+        }
         let inspectedTarget = resolved
         remember(inspectedTarget)
         if case .image = document.kind { inspectedImages[document.resolvedPath] = (document, inspectedTarget) }

@@ -30,6 +30,7 @@ public enum CLIArguments: Equatable {
     Target options:
       --server HOST  --block BLOCK  --session SESSION  --pwd DIR
       --line N       --col N        --mode auto|diff|file|asset
+      --base REF     Diff the working tree against REF. Omit PATH to review all changed files.
       --clipboard    Copy steering notes to the clipboard
       --literal-path Preserve any :LINE or :LINE:COL in the filename
 
@@ -130,7 +131,7 @@ public enum CLIArguments: Equatable {
                         review.timeoutSeconds = seconds
                     }
                     continue
-                case "--server", "--block", "--session", "--pwd", "--line", "--col", "--mode":
+                case "--server", "--block", "--session", "--pwd", "--line", "--col", "--mode", "--base":
                     guard acceptsTarget else { throw UsageError(message: "Unexpected argument '\(option)'.") }
                     let value = try optionValue(option, from: &options)
                     switch option {
@@ -138,6 +139,11 @@ public enum CLIArguments: Equatable {
                     case "--block": target.blockID = value
                     case "--session": target.sessionID = value
                     case "--pwd": target.pwd = value
+                    case "--base":
+                        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            throw UsageError(message: "Missing value for --base.")
+                        }
+                        target.diffBaseRef = value
                     case "--line": target.line = try position(value, for: option)
                     case "--col": target.column = try position(value, for: option)
                     default:

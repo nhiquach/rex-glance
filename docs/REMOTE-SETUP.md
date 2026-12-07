@@ -78,6 +78,30 @@ rex open "glance://open?server=my-devbox&path=/path/to/repo/src/main.rs&line=42&
 
 ---
 
+## Remote-Initiated Reviews (`glance-remote` + Socket Forwarding)
+
+Start Rex Glance on your Mac, then run the tunnel helper there from this repository:
+
+```bash
+./scripts/glance-tunnel.sh my-devbox --install-remote
+```
+
+The helper prefers Rex 1.0.1's `rex forward new -R` when available. Use `--mode ssh` to force OpenSSH reverse socket forwarding. The SSH server must allow reverse Unix socket forwarding. In SSH mode, the helper probes and removes any stale remote socket left behind by an earlier session before re-binding (if you manage your own `ssh -R` tunnels, enable `StreamLocalBindUnlink yes` in the remote `sshd_config`). Keep the helper running while the remote agent uses it. Installation uses SSH to put the Python 3.8+ CLI in `~/.local/bin` on the remote host. Add that directory to the remote `PATH` if needed.
+
+In the remote shell, set `GLANCE_SERVER` to a host alias your Mac can use to fetch the remote files, then run these commands from the repo:
+
+```bash
+export GLANCE_SERVER=my-devbox
+glance-remote ping
+glance-remote open src/app.ts:42:8
+glance-remote review src/app.ts --question "Ready to merge?" --wait --json
+glance-remote inbox
+```
+
+The blocking review prints the decision and notes as JSON when the reviewer responds or the review expires. Check the JSON `decision` field even when the command exits successfully. Add `--timeout SECONDS` to set the review deadline. If you forward a custom `--remote-socket`, use the `GLANCE_SOCKET` export printed by the helper.
+
+---
+
 ## 3. Troubleshooting
 
 | Symptom | Check & Fix |

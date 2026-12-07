@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Send Rex Glance commands through a forwarded Unix socket."""
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+
+MESSAGE_LIMIT = 1024 * 1024
+REVIEW_ACTIONS = ("approve", "request-changes")
+DECISIONS = {
+    "approved": ("Approved", 0),
+    "changes_requested": ("Changes requested", 0),
+    "dismissed": ("Review dismissed", 2),
+    "timed_out": ("Review timed out", 2),
+}
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def positive_int(value):
+    if re.fullmatch(r"\+?[0-9]+", value):
+        digits = value.lstrip("+").lstrip("0")
+        if 0 < len(digits) <= 19 and (number := int(digits)) <= 2**63 - 1:
+            return number
+    raise argparse.ArgumentTypeError("requires a positive integer")
+
+
+def split_location(path):
+    prefix, _, last = path.rpartition(":")
+    if prefix:
+        try:
+            number = positive_int(last)
+        except argparse.ArgumentTypeError:
+            pass
+        else:
+            stem, _, previous = prefix.rpartition(":")
+            if stem:
+                try:
+                    return stem, positive_int(previous), number
+                except argparse.ArgumentTypeError:
+                    pass
+            return prefix, number, None
+    return path, None, None
+
+
+def callout_lines(value):
+    start, separator, end = value.partition("-")
+    try:
+        start = positive_int(start)
+        end = positive_int(end) if separator else start
+    except argparse.ArgumentTypeError:
+        return None
+    return (start, end) if start <= end else None
+
+
+def parse_callout(specification):
+    first, separator, remainder = specification.partition(":")
+    scope = None
+    bounds = callout_lines(first)
+    message = remainder
+    if separator and bounds is None:
+        scope = first
+        location, _, message = remainder.partition(":")
+        bounds = callout_lines(location)
+    severity = "info"
+    prefix, _, rest = message.partition(":")
+    if ":" in message and prefix in ("warn", "question"):
+        severity = "warning" if prefix == "warn" else "question"
+        message = rest
+    message = message.strip()
+    if bounds is None or scope == "" or not message:
+        raise argparse.ArgumentTypeError(
+            "requires [PATH:]START[-END]:[warn:|question:]MESSAGE"
+        )
+    callout = dict(id=str(uuid.uuid4()), startLine=bounds[0], endLine=bounds[1],
+                   message=message, severity=severity)
+    if scope is not None:
+        callout["path"] = scope
+    return callout
+
+
+def parse_actions(value):
+    actions = [action.strip() for action in value.split(",")]
+    if any(action not in REVIEW_ACTIONS for action in actions):
+        raise argparse.ArgumentTypeError("requires approve, request-changes, or both")
+    return list(dict.fromkeys(actions))
+
+
+def parse_timeout(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = 0
+    # Leave room for the grace period in the socket timeout.
+    if not 0 < seconds <= (2**63 - 1) // 1_000_000_000 - 15:
+        raise argparse.ArgumentTypeError("requires a positive duration in seconds within socket limits")
+    return seconds
+
+
+def non_empty_base(value):
+    if not value or not value.strip():
+        raise argparse.ArgumentTypeError("requires a non-empty git base ref")
+    return value
+
+
+def parse_arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="glance-remote", description="Use Rex Glance through a forwarded Unix socket."
+    )
+    commands = parser.add_subparsers(metavar="COMMAND")
+    descriptions = {
+        "ping": "check whether the HUD is listening",
+        "status": "show HUD status as JSON",
+        "close": "close the HUD",
+        "inbox": "list reviews or open the next inbox item",
+        "open": "preview a remote path or the focused Rex pane",
+        "review": "submit a review and optionally wait for a decision",
+    }
+    command_parsers = {}
+    for name, description in descriptions.items():
+        command = commands.add_parser(name, help=description, description=description,
+                                      allow_abbrev=False)
+        command_parsers[name] = command
+        command.add_argument("--json", action="store_true", help="print JSON")
+        command.add_argument("--socket", metavar="PATH", help="override GLANCE_SOCKET")
+        command.add_argument("--local", action="store_true", help="allow local HUD testing")
+        if name == "inbox":
+            command.add_argument("next", nargs="?", choices=("next",))
+        if name in ("open", "review"):
+            command.add_argument("paths", nargs="*", metavar="PATH[:LINE[:COL]]")
+            command.add_argument("--server", metavar="HOST", help="override GLANCE_SERVER or REX_SERVER")
+            command.add_argument("--block", help="override REX_BLOCK")
+            command.add_argument("--session", help="override REX_SESSION")
+            command.add_argument("--pwd", metavar="DIR", help="override the current directory")
+            command.add_argument("--line", type=positive_int, metavar="N")
+            command.add_argument("--col", type=positive_int, metavar="N")
+            command.add_argument("--mode", choices=("auto", "diff", "file", "asset"), default="auto")
+            command.add_argument("--clipboard", action="store_true")
+            command.add_argument("--literal-path", action="store_true")
+            command.add_argument("--base", type=non_empty_base, metavar="REF", help="attach a diff base reference")
+            command.add_argument("--callout", action="append", type=parse_callout, default=[],
+                                 metavar="[PATH:]START[-END]:[warn:|question:]MESSAGE")
+            command.add_argument("--compare", action="append", metavar="BEFORE",
+                                 help="compare BEFORE with the single target path as assets")
+        if name == "review":
+            command.add_argument("--question")
+            command.add_argument("--actions", type=parse_actions, default=REVIEW_ACTIONS,
+                                 metavar="approve,request-changes")
+            command.add_argument("--wait", action="store_true")
+            command.add_argument("--timeout", type=parse_timeout, metavar="SECONDS")
+
+    if not argv or argv[0] == "help":
+        parser.print_help()
+        parser.exit()
+    name = argv[0]
+    if name not in command_parsers:
+        parser.parse_args(argv)
+        parser.error("a command is required")
+    command = command_parsers[name]
+    arguments = argv[1:]
+    if name in ("open", "review") and "--" in arguments:
+        delimiter = arguments.index("--")
+        options = command.parse_intermixed_args(arguments[:delimiter])
+        options.paths.extend(arguments[delimiter + 1:])
+    else:
+        options = command.parse_intermixed_args(arguments)
+    return name, command, options
+
+
+def scope_path(path, pwd):
+    def file_path(value):
+        if value.startswith("file://"):
+            try:
+                return unquote(urlsplit(value).path)
+            except ValueError:
+                return value[len("file://"):]
+        return value
+
+    path = file_path(path)
+    if not path.startswith(("/", "~/")):
+        path = file_path(pwd).rstrip("/") + "/" + path
+    root = "/" if path.startswith("/") else ""
+    parts = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." and parts and parts[-1] not in ("..", "~"):
+            parts.pop()
+        elif part != ".." or not root:
+            parts.append(part)
+    return root + "/".join(parts) or "."
+
+
+def build_targets(command, parser, options):
+    env = os.environ
+    server = options.server or env.get("GLANCE_SERVER") or env.get("REX_SERVER") or None
+    if server is None and not options.local:
+        parser.error("use 'export GLANCE_SERVER=<ssh-host-alias>' or pass --server <ssh-host-alias> "
+                     "(use --local to test the local HUD)")
+    if any(not path for path in options.paths):
+        parser.error("target paths must be non-empty")
+    if options.compare:
+        if len(options.compare) != 1 or not options.compare[0] or len(options.paths) != 1:
+            parser.error("--compare requires a before path and exactly one target path")
+    elif command == "open" and len(options.paths) > 1:
+        parser.error("open accepts at most one target path")
+
+    pwd = options.pwd or os.getcwd()
+    mode = "asset" if options.compare else options.mode
+    literal = options.literal_path or bool(options.compare)
+    targets = []
+    for path in options.paths or [None]:
+        line = column = None
+        if path is not None and not literal:
+            path, line, column = split_location(path)
+        target = dict(
+            server=server, blockID=options.block or env.get("REX_BLOCK") or None,
+            sessionID=options.session or env.get("REX_SESSION") or None,
+            pwd=pwd, path=path, line=options.line or line, column=options.col or column,
+            mode=mode, literalPath=literal, fallbackClipboard=options.clipboard,
+            compareBeforePath=options.compare[0] if options.compare else None,
+            diffBaseRef=options.base,
+        )
+        target["callouts"] = [
+            callout for callout in options.callout
+            if path is None or "path" not in callout
+            or scope_path(callout["path"], pwd) == scope_path(path, pwd)
+        ]
+        targets.append({key: value for key, value in target.items() if value is not None})
+    return targets
+
+
+def socket_path(override):
+    configured = override or os.environ.get("GLANCE_SOCKET")
+    if configured:
+        return Path(configured).expanduser()
+    remote = Path.home() / ".cache/rex-glance/hud.sock"
+    mac = Path.home() / "Library/Caches/RexGlance/hud.sock"
+    return mac if not remote.exists() and mac.exists() else remote
+
+
+def encode_json(value, **options):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False, **options)
+
+
+def round_trip(path, request, timeout):
+    start = time.monotonic()
+    frame = encode_json(request).encode("utf-8")
+    if len(frame) > MESSAGE_LIMIT:
+        raise ProtocolError("Socket request exceeds the 1 MiB size limit.")
+    deadline = None if timeout is None else start + timeout
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        try:
+            client.connect(str(path))
+        except OSError as error:
+            raise ProtocolError(
+                f"Cannot connect to Rex Glance socket at {path}. "
+                "Run `./scripts/glance-tunnel.sh <host>` on your Mac to forward hud.sock. "
+                f"({error})"
+            ) from error
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Unix socket operation timed out")
+            client.settimeout(remaining)
+        client.sendall(frame + b"\n")
+        response = bytearray()
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Unix socket operation timed out")
+                client.settimeout(remaining)
+            chunk = client.recv(8192)
+            if not chunk:
+                raise ProtocolError("Socket closed before a complete JSON message arrived.")
+            body, newline, _ = chunk.partition(b"\n")
+            if len(response) + len(body) > MESSAGE_LIMIT:
+                raise ProtocolError("Socket response exceeds the 1 MiB size limit.")
+            response.extend(body)
+            if newline:
+                break
+    try:
+        reply = json.loads(response.decode("utf-8"))
+    except ValueError as error:
+        raise ProtocolError("Rex Glance returned invalid JSON.") from error
+    if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
+        raise ProtocolError("Rex Glance returned an invalid response.")
+    return reply, (time.monotonic() - start) * 1000
+
+
+def print_response(command, options, response, latency):
+    ok = response["ok"]
+    message = response.get("message")
+    if message is not None and not isinstance(message, str):
+        raise ProtocolError("Rex Glance returned an invalid message.")
+    result = response.get("reviewResult")
+    if command == "review" and ok:
+        if result is not None:
+            decision = result.get("decision") if isinstance(result, dict) else None
+            if not isinstance(decision, str) or decision not in DECISIONS:
+                raise ProtocolError("Rex Glance returned an invalid review decision.")
+            if options.json:
+                print(encode_json(result, sort_keys=True))
+                return 0
+            label, code = DECISIONS[decision]
+            print(label)
+            formatted_notes = result.get("formattedNotes")
+            if formatted_notes is not None and not isinstance(formatted_notes, str):
+                raise ProtocolError("Rex Glance returned invalid review notes.")
+            if formatted_notes:
+                print(formatted_notes)
+            return code
+        if options.wait:
+            raise ProtocolError("Rex Glance did not return a review decision.")
+    if options.json or command == "status":
+        print(encode_json(response, sort_keys=True))
+    elif not ok:
+        print(f"glance-remote: {message or 'Request failed.'}", file=sys.stderr)
+    elif command == "ping":
+        print(f"{latency:.2f} ms")
+    elif command == "inbox" and response.get("inboxItems") is not None:
+        items = response["inboxItems"]
+        if not isinstance(items, list):
+            raise ProtocolError("Rex Glance returned an invalid inbox list.")
+        if not items:
+            print("Review Inbox is empty.")
+        for item in items:
+            if not isinstance(item, dict):
+                raise ProtocolError("Rex Glance returned an invalid inbox item.")
+            label = item.get("label")
+            status = item.get("status")
+            question = item.get("question")
+            if not isinstance(label, str) or not isinstance(status, str) or (
+                question is not None and not isinstance(question, str)
+            ):
+                raise ProtocolError("Rex Glance returned an invalid inbox item.")
+            suffix = f" — {question}" if question is not None else ""
+            print(f"{label} [{status}]{suffix}")
+    elif command == "open" and response.get("latencyMs") is not None:
+        latency_ms = response["latencyMs"]
+        if not isinstance(latency_ms, (int, float)) or isinstance(latency_ms, bool):
+            raise ProtocolError("Rex Glance returned an invalid latency value.")
+        print(f"{message or 'HUD summoned'} ({latency_ms:.2f} ms)")
+    elif message is not None:
+        print(message)
+    return 0 if ok else 1
+
+
+def main(argv):
+    command, parser, options = parse_arguments(argv)
+    if command == "inbox" and options.next:
+        command = "inbox_next"
+    request = {"command": command}
+    timeout = 5
+    if command in ("open", "review"):
+        targets = build_targets(command, parser, options)
+        if command == "open":
+            request["target"] = targets[0]
+        else:
+            review = dict(reviewID=str(uuid.uuid4()), targets=targets,
+                          actions=options.actions, wait=options.wait)
+            if options.question is not None:
+                review["question"] = options.question
+            if options.timeout is not None:
+                review["timeoutSeconds"] = options.timeout
+            if options.wait:
+                timeout = None if options.timeout is None else options.timeout + 15
+            request["review"] = review
+
+    request["sentAtEpochMs"] = time.time() * 1000
+    response, latency = round_trip(socket_path(options.socket), request, timeout)
+    return print_response(command, options, response, latency)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("glance-remote: Interrupted.", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, RuntimeError, ValueError, ProtocolError) as error:
+        print(f"glance-remote: {error}", file=sys.stderr)
+        sys.exit(1)

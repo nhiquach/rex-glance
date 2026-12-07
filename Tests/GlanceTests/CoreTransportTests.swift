@@ -13,6 +13,44 @@ enum CoreTransportTests {
     }
 
     static func register(_ runner: TestRunner) {
+        runner.test("core", "Glance URL preserves branch base refs") {
+            for ref in ["origin/main", "HEAD~2", "feature/foo+bar&baz"] {
+                let target = GlanceTarget(diffBaseRef: ref)
+                let url = GlanceURLParser.encode(target)
+                try expectEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems, [
+                    URLQueryItem(name: "base", value: ref),
+                ])
+                try expectEqual(GlanceURLParser.parse(url), target)
+            }
+            for invalid in ["glance://open?base=", "glance://open?base=%20", "glance://open?base"] {
+                try expectEqual(GlanceURLParser.parse(URL(string: invalid)!), nil)
+            }
+        }
+
+        runner.test("core", "Branch review handles submodules, trailing-newline repo roots, empty base refs and non-git directories") {
+            try await branchReviewEdgeCases()
+        }
+
+        runner.test("core", "Branch review discovers and diffs committed, staged, unstaged and untracked files locally and over SSH") {
+            try await branchReviewTransport()
+        }
+
+        runner.test("core", "SSH branch script quotes refs, verifies them and uses the verified commit for the diff") {
+            let ref = "feature/quote'$(false)"
+            let script = try SSHControlMasterAdapter.script(path: "/repo/file.swift", marker: "FRAME", maxBytes: 1024, baseRef: ref)
+            try expect(script.contains("base=" + SSHControlMasterAdapter.shellQuote(ref)))
+            try expect(script.contains(#"rev-parse --verify --quiet "$base^{commit}""#))
+            try expect(script.contains(#"diff --no-ext-diff --no-textconv --no-color --unified=3 "$base" -- "$rel""#))
+            for unsafe in ["--output=unexpected", "-q", "main\nnext", "main\0next"] {
+                do {
+                    _ = try SSHControlMasterAdapter.script(path: "/repo/file.swift", marker: "FRAME", maxBytes: 1024, baseRef: unsafe)
+                    throw FixtureError("Built an SSH script for an unsafe base")
+                } catch TransportError.unknownBaseRef(let actual) {
+                    try expectEqual(actual, unsafe)
+                }
+            }
+        }
+
         runner.test("core", "Glance URL parsing and round-trip") {
             let url = URL(string: "glance://open?server=ssh%3A%2F%2Fdev%40host&block=b1&session=s1&path=src%2Ffoo.swift%3A42%3A8&pwd=%2Fwork&mode=diff&clipboard=true")!
             let expected = GlanceTarget(
@@ -640,6 +678,210 @@ enum CoreTransportTests {
                 threwOnMissingBefore = true
             }
             try expect(threwOnMissingBefore, "Missing compareBeforePath must fail instead of falling back silently")
+        }
+    }
+
+    private static func branchReviewTransport() async throws {
+        let files = FileManager.default
+        let temporary = files.temporaryDirectory.appendingPathComponent("glance-branch-\(UUID())")
+        let repo = temporary.appendingPathComponent("repo")
+        let nested = repo.appendingPathComponent("nested")
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: temporary) }
+        let ssh = temporary.appendingPathComponent("ssh-fixture")
+        let fixture = """
+        #!/bin/sh
+        printf 'ssh\\n' >> "$0.calls"
+        for script do :; done
+        exec /bin/sh -c "$script"
+        """
+        try Data(fixture.utf8).write(to: ssh)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ssh.path)
+        let remote = SSHControlMasterAdapter(executable: ssh.path)
+        let local = TransportRouter()
+        let tracked = repo.appendingPathComponent("a.txt")
+        let added = repo.appendingPathComponent("added.txt")
+        let deleted = nested.appendingPathComponent("deleted.txt")
+        let untracked = repo.appendingPathComponent("-untracked\nname:12.txt")
+        let commit = ["-c", "user.name=Glance", "-c", "user.email=glance@example.test", "-c", "commit.gpgSign=false", "commit", "-qm"]
+        try await git(["init", "-qb", "main"], in: repo)
+        try Data("base line\n".utf8).write(to: tracked)
+        try Data("deleted on the branch\n".utf8).write(to: deleted)
+        try await git(["add", "."], in: repo)
+        try await git(commit + ["Base"], in: repo)
+        for source: any RemoteSource in [local, remote] {
+            let server = source.kind == .local ? nil : "example.test"
+            do {
+                _ = try await source.fetch(target: GlanceTarget(server: server, pwd: repo.path, diffBaseRef: "main"))
+                throw FixtureError("A clean branch returned a file")
+            } catch TransportError.noBranchChanges(let base) {
+                try expectEqual(base, "main")
+            }
+        }
+        let escapedBase = "feature/quote'$(false)"
+        try await git(["branch", escapedBase], in: repo)
+        try await git(["checkout", "-qb", "branch-review"], in: repo)
+        try Data("committed edit\n".utf8).write(to: tracked)
+        try await git(["rm", "-q", "--", "nested/deleted.txt"], in: repo)
+        try await git(["add", "a.txt"], in: repo)
+        try await git(commit + ["Edit and delete"], in: repo)
+        try Data("committed addition\n".utf8).write(to: added)
+        try await git(["add", "added.txt"], in: repo)
+        try await git(commit + ["Add file"], in: repo)
+        try Data("committed edit\nstaged edit\n".utf8).write(to: tracked)
+        try await git(["add", "a.txt"], in: repo)
+        try Data("committed edit\nstaged edit\nunstaged edit\n".utf8).write(to: tracked)
+        try Data("untracked addition\n".utf8).write(to: untracked)
+        let extraPaths = (10...20).map { "untracked-\($0).txt" }
+        for path in extraPaths {
+            try Data("another untracked addition\n".utf8).write(to: repo.appendingPathComponent(path))
+        }
+        let gitRoot = try await ProcessRunner.run("/usr/bin/git", arguments: ["rev-parse", "--show-toplevel"], workingDirectory: repo)
+        try expectEqual(gitRoot.exitCode, 0)
+        let root = URL(fileURLWithPath: String(gitRoot.stdoutText.dropLast()))
+
+        let sshCalls = URL(fileURLWithPath: ssh.path + ".calls")
+        for source: any RemoteSource in [local, remote] {
+            let server = source.kind == .local ? nil : "example.test"
+            var target = GlanceTarget(server: server, pwd: repo.path, diffBaseRef: "main")
+            let first = try await source.fetch(target: target)
+            if server != nil {
+                try expectEqual(try String(contentsOf: sshCalls, encoding: .utf8), "ssh\nssh\n")
+            }
+            try expectEqual(first.target.mode, .diff)
+            try expectEqual(first.target.diffBaseRef, "main")
+            let paths = ["a.txt", "added.txt", "nested/deleted.txt", untracked.lastPathComponent] + extraPaths
+            try expectEqual(first.candidates.map(\.rawPath), paths)
+            try expectEqual(first.candidates.map(\.resolvedPath), paths.map { root.appendingPathComponent($0).path })
+            try expectEqual(first.resolvedPath, root.appendingPathComponent("a.txt").path)
+            for line in ["-base line", "+committed edit", "+staged edit", "+unstaged edit"] {
+                try expect(first.diffRaw?.contains(line) == true, "Missing \(line) from the branch diff")
+            }
+            for (path, line) in [(added.path, "+committed addition"), (deleted.path, "-deleted on the branch"),
+                                 (untracked.path, "+untracked addition")] {
+                target.path = path
+                let document = try await source.fetch(target: target)
+                try expect(document.diffRaw?.contains(line) == true, "Missing \(line) from the branch diff")
+                if path == deleted.path { try expectEqual(document.textContent, nil) }
+            }
+            target.path = tracked.path
+            target.diffBaseRef = escapedBase
+            let escaped = try await source.fetch(target: target)
+            try expect(escaped.diffRaw?.contains("-base line") == true)
+
+            for ref in ["missing-ref", "--output=unexpected", "", "   "] {
+                target.diffBaseRef = ref
+                do {
+                    _ = try await source.fetch(target: target)
+                    throw FixtureError("Accepted an invalid git base")
+                } catch TransportError.unknownBaseRef(let actual) {
+                    try expectEqual(actual, ref)
+                    try expectEqual(TransportError.unknownBaseRef(actual).localizedDescription, "Unknown git base ref '\(ref)'")
+                }
+            }
+        }
+    }
+
+    private static func branchReviewEdgeCases() async throws {
+        let files = FileManager.default
+        let temporary = files.temporaryDirectory.appendingPathComponent("glance-branch-edge-\(UUID())")
+        let notRepo = temporary.appendingPathComponent("not-a-repo")
+        let subSource = temporary.appendingPathComponent("sub-source")
+        let parentRepo = temporary.appendingPathComponent("parent-repo")
+        let lfRepo = temporary.appendingPathComponent("repo-newline\n")
+        for dir in [notRepo, subSource, parentRepo, lfRepo] {
+            try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        defer { try? files.removeItem(at: temporary) }
+
+        let ssh = temporary.appendingPathComponent("ssh-fixture")
+        let fixture = """
+        #!/bin/sh
+        for script do :; done
+        exec /bin/sh -c "$script"
+        """
+        try Data(fixture.utf8).write(to: ssh)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ssh.path)
+        let remote = SSHControlMasterAdapter(executable: ssh.path)
+        let local = TransportRouter()
+        let commit = ["-c", "user.name=Glance", "-c", "user.email=glance@example.test", "-c", "commit.gpgSign=false", "commit", "-qm"]
+
+        // 1. Non-git directory produces a distinct repository discovery error (not unknownBaseRef).
+        let outsideFile = notRepo.appendingPathComponent("plain.txt")
+        try Data("hello\n".utf8).write(to: outsideFile)
+        for source: any RemoteSource in [local, remote] {
+            let server = source.kind == .local ? nil : "example.test"
+            for target in [
+                GlanceTarget(server: server, pwd: notRepo.path, diffBaseRef: "HEAD"),
+                GlanceTarget(server: server, path: outsideFile.path, diffBaseRef: "HEAD"),
+            ] {
+                do {
+                    _ = try await source.fetch(target: target)
+                    throw FixtureError("Accepted a non-git directory for branch review")
+                } catch TransportError.notAGitRepository(let directory, let isRemote) {
+                    try expectEqual(isRemote, server != nil)
+                    try expect(!directory.isEmpty)
+                    let desc = TransportError.notAGitRepository(directory: directory, isRemote: isRemote).localizedDescription
+                    try expect(desc.contains("Not inside a Git repository"))
+                    try expect(desc.contains("--pwd"))
+                }
+            }
+        }
+
+        // 2. Changed submodule (gitlink) + changed regular file renders diff-only for gitlink and exposes both candidates.
+        try await git(["init", "-qb", "main"], in: subSource)
+        try Data("v1\n".utf8).write(to: subSource.appendingPathComponent("sub.txt"))
+        try await git(["add", "."], in: subSource)
+        try await git(commit + ["Sub v1"], in: subSource)
+
+        try await git(["init", "-qb", "main"], in: parentRepo)
+        try Data("base\n".utf8).write(to: parentRepo.appendingPathComponent("zzz-file.txt"))
+        try await git(["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSource.path, "aaa-module"], in: parentRepo)
+        try await git(["add", "."], in: parentRepo)
+        try await git(commit + ["Parent base"], in: parentRepo)
+
+        // Advance submodule commit and modify regular file.
+        let subWorktree = parentRepo.appendingPathComponent("aaa-module")
+        try Data("v2\n".utf8).write(to: subWorktree.appendingPathComponent("sub.txt"))
+        try await git(["add", "."], in: subWorktree)
+        try await git(commit + ["Sub v2"], in: subWorktree)
+        try Data("edited\n".utf8).write(to: parentRepo.appendingPathComponent("zzz-file.txt"))
+
+        for source: any RemoteSource in [local, remote] {
+            let server = source.kind == .local ? nil : "example.test"
+            let first = try await source.fetch(target: GlanceTarget(server: server, pwd: parentRepo.path, diffBaseRef: "HEAD"))
+            try expectEqual(first.displayPath, "aaa-module")
+            try expectEqual(first.textContent, nil)
+            try expect(first.diffRaw?.contains("Subproject commit") == true, "Missing submodule diff hunk")
+            try expectEqual(first.candidates.map(\.rawPath), ["aaa-module", "zzz-file.txt"])
+
+            // Explicit fetch of both the gitlink and the regular file succeeds.
+            let switchedFile = try await source.fetch(target: GlanceTarget(
+                server: server, path: first.candidates[1].resolvedPath, pwd: parentRepo.path, diffBaseRef: "HEAD"
+            ))
+            try expect(switchedFile.diffRaw?.contains("+edited") == true)
+            let switchedSub = try await source.fetch(target: GlanceTarget(
+                server: server, path: first.candidates[0].resolvedPath, pwd: parentRepo.path, diffBaseRef: "HEAD"
+            ))
+            try expect(switchedSub.diffRaw?.contains("Subproject commit") == true)
+            try expectEqual(switchedSub.textContent, nil)
+        }
+
+        // 3. Repository directory whose basename ends with LF works for pathless and explicit lookup locally and over SSH.
+        try await git(["init", "-qb", "main"], in: lfRepo)
+        let lfFile = lfRepo.appendingPathComponent("note.txt")
+        try Data("before\n".utf8).write(to: lfFile)
+        try await git(["add", "."], in: lfRepo)
+        try await git(commit + ["LF repo base"], in: lfRepo)
+        try Data("after\n".utf8).write(to: lfFile)
+
+        for source: any RemoteSource in [local, remote] {
+            let server = source.kind == .local ? nil : "example.test"
+            let discovered = try await source.fetch(target: GlanceTarget(server: server, pwd: lfRepo.path, diffBaseRef: "HEAD"))
+            try expectEqual(discovered.displayPath, "note.txt")
+            try expect(discovered.diffRaw?.contains("+after") == true)
+            let explicit = try await source.fetch(target: GlanceTarget(server: server, path: lfFile.path, diffBaseRef: "HEAD"))
+            try expect(explicit.diffRaw?.contains("+after") == true)
         }
     }
 
