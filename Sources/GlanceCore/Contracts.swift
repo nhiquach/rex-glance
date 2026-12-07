@@ -73,6 +73,7 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
     public var maxBinaryBytes: Int?
     public var callouts: [AgentCallout]
     public var compareBeforePath: String?
+    public var diffBaseRef: String?
 
     public init(
         server: String? = nil,
@@ -87,7 +88,8 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         literalPath: Bool = false,
         maxBinaryBytes: Int? = nil,
         callouts: [AgentCallout] = [],
-        compareBeforePath: String? = nil
+        compareBeforePath: String? = nil,
+        diffBaseRef: String? = nil
     ) {
         self.server = server
         self.blockID = blockID
@@ -102,10 +104,11 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         self.maxBinaryBytes = maxBinaryBytes
         self.callouts = callouts
         self.compareBeforePath = compareBeforePath
+        self.diffBaseRef = diffBaseRef
     }
 
     private enum CodingKeys: String, CodingKey {
-        case server, blockID, sessionID, path, line, column, pwd, mode, fallbackClipboard, literalPath, maxBinaryBytes, callouts, compareBeforePath
+        case server, blockID, sessionID, path, line, column, pwd, mode, fallbackClipboard, literalPath, maxBinaryBytes, callouts, compareBeforePath, diffBaseRef
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +126,7 @@ public struct GlanceTarget: Codable, Sendable, Equatable, Hashable {
         maxBinaryBytes = try container.decodeIfPresent(Int.self, forKey: .maxBinaryBytes)
         callouts = try container.decodeIfPresent([AgentCallout].self, forKey: .callouts) ?? []
         compareBeforePath = try container.decodeIfPresent(String.self, forKey: .compareBeforePath)
+        diffBaseRef = try container.decodeIfPresent(String.self, forKey: .diffBaseRef)
     }
 }
 
