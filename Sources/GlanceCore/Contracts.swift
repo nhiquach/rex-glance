@@ -447,12 +447,95 @@ public struct LoadedDocument: Sendable, Equatable {
     }
 }
 
+public enum DiffSide: String, Codable, Sendable, Equatable, Hashable {
+    case old
+    case new
+}
+
 public enum SteeringAnchor: Codable, Sendable, Equatable {
-    case lines(start: Int, end: Int, symbol: String?)
+    case lines(start: Int, end: Int, symbol: String?, side: DiffSide? = nil)
     case imagePin(x: Int, y: Int)
     case imageBox(x: Int, y: Int, width: Int, height: Int)
     case jsonPath(String)
     case file
+
+    private enum OuterKeys: String, CodingKey {
+        case lines, imagePin, imageBox, jsonPath, file
+    }
+
+    private enum LinesKeys: String, CodingKey {
+        case start, end, symbol, side
+    }
+
+    private enum PinKeys: String, CodingKey {
+        case x, y
+    }
+
+    private enum BoxKeys: String, CodingKey {
+        case x, y, width, height
+    }
+
+    private enum JSONPathKeys: String, CodingKey {
+        case _0
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: OuterKeys.self)
+        if container.contains(.lines) {
+            let nested = try container.nestedContainer(keyedBy: LinesKeys.self, forKey: .lines)
+            self = .lines(
+                start: try nested.decode(Int.self, forKey: .start),
+                end: try nested.decode(Int.self, forKey: .end),
+                symbol: try nested.decodeIfPresent(String.self, forKey: .symbol),
+                side: try nested.decodeIfPresent(DiffSide.self, forKey: .side)
+            )
+        } else if container.contains(.imagePin) {
+            let nested = try container.nestedContainer(keyedBy: PinKeys.self, forKey: .imagePin)
+            self = .imagePin(x: try nested.decode(Int.self, forKey: .x), y: try nested.decode(Int.self, forKey: .y))
+        } else if container.contains(.imageBox) {
+            let nested = try container.nestedContainer(keyedBy: BoxKeys.self, forKey: .imageBox)
+            self = .imageBox(
+                x: try nested.decode(Int.self, forKey: .x),
+                y: try nested.decode(Int.self, forKey: .y),
+                width: try nested.decode(Int.self, forKey: .width),
+                height: try nested.decode(Int.self, forKey: .height)
+            )
+        } else if container.contains(.jsonPath) {
+            let nested = try container.nestedContainer(keyedBy: JSONPathKeys.self, forKey: .jsonPath)
+            self = .jsonPath(try nested.decode(String.self, forKey: ._0))
+        } else if container.contains(.file) {
+            self = .file
+        } else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown SteeringAnchor"))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: OuterKeys.self)
+        switch self {
+        case let .lines(start, end, symbol, side):
+            var nested = container.nestedContainer(keyedBy: LinesKeys.self, forKey: .lines)
+            try nested.encode(start, forKey: .start)
+            try nested.encode(end, forKey: .end)
+            try nested.encodeIfPresent(symbol, forKey: .symbol)
+            try nested.encodeIfPresent(side, forKey: .side)
+        case let .imagePin(x, y):
+            var nested = container.nestedContainer(keyedBy: PinKeys.self, forKey: .imagePin)
+            try nested.encode(x, forKey: .x)
+            try nested.encode(y, forKey: .y)
+        case let .imageBox(x, y, width, height):
+            var nested = container.nestedContainer(keyedBy: BoxKeys.self, forKey: .imageBox)
+            try nested.encode(x, forKey: .x)
+            try nested.encode(y, forKey: .y)
+            try nested.encode(width, forKey: .width)
+            try nested.encode(height, forKey: .height)
+        case let .jsonPath(path):
+            var nested = container.nestedContainer(keyedBy: JSONPathKeys.self, forKey: .jsonPath)
+            try nested.encode(path, forKey: ._0)
+        case .file:
+            _ = container.nestedContainer(keyedBy: PinKeys.self, forKey: .file)
+        }
+    }
 }
 
 public struct DOMRect: Codable, Sendable, Equatable, Hashable {
@@ -493,10 +576,17 @@ public struct DOMElementInfo: Codable, Sendable, Equatable, Hashable {
         self.rect = rect
     }
 
+    private var normalizedSelector: String {
+        selector
+            .replacingOccurrences(of: #"[ \t]*[\r\n]+[ \t]*"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+
     public var summary: String {
-        let base = selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            : selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSelector = normalizedSelector
+        let cleanTag = tag
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let base = cleanSelector.isEmpty ? cleanTag : cleanSelector
         let rawCaption = [text, label]
             .compactMap { $0?.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
             .first { !$0.isEmpty }
@@ -506,8 +596,39 @@ public struct DOMElementInfo: Codable, Sendable, Equatable, Hashable {
             let escaped = caption.replacingOccurrences(of: "\"", with: "'")
             let clipped = escaped.count > 48 ? String(escaped.prefix(47)) + "…" : escaped
             parts.append("\"\(clipped)\"")
-        } else if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
+        } else if let role = role?.split(whereSeparator: \.isWhitespace).joined(separator: " "), !role.isEmpty {
             parts.append("role=\(role)")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Escaped summary safe inside outer `[...]` delimiters while preserving selector whitespace.
+    public var bracketSafeSummary: String {
+        let cleanSelector = normalizedSelector
+        let cleanTag = tag
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let base = cleanSelector.isEmpty ? cleanTag : cleanSelector
+        let rawCaption = [text, label]
+            .compactMap { $0?.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .first { !$0.isEmpty }
+        var parts: [String] = []
+        if !base.isEmpty {
+            parts.append(base)
+        }
+        if let caption = rawCaption {
+            let clipped = caption.count > 48 ? String(caption.prefix(47)) + "…" : caption
+            let escaped = clipped
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "]", with: "\\]")
+            parts.append("\"\(escaped)\"")
+        } else if let role = role?.split(whereSeparator: \.isWhitespace).joined(separator: " "), !role.isEmpty {
+            let escapedRole = role
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "]", with: "\\]")
+            parts.append("role=\(escapedRole)")
         }
         return parts.joined(separator: " ")
     }

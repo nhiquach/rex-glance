@@ -60,10 +60,14 @@ struct WebPreviewView: View {
         .onAppear {
             browser.onShortcut = handleShortcut
             session.webBrowser = browser
+            bindElementResolver()
         }
         .onDisappear {
             browser.onShortcut = nil
-            if session.webBrowser === browser { session.webBrowser = nil }
+            if session.webBrowser === browser {
+                session.resolveWebElement = nil
+                session.webBrowser = nil
+            }
         }
         .task(id: captureID) {
             guard let id = captureID else { return }
@@ -153,6 +157,7 @@ struct WebPreviewView: View {
             captureID = nil
             snapshotError = nil
             annotating = false
+            bindElementResolver()
             if let view = browser.webView { view.window?.makeFirstResponder(view) }
         } else {
             // Queued coordinates must keep the snapshot they were drawn on.
@@ -161,6 +166,7 @@ struct WebPreviewView: View {
             if browser.hasFocus { browser.webView?.window?.makeFirstResponder(nil) }
             snapshot = existing
             annotating = true
+            bindElementResolver()
             if existing == nil { startCapture() }
         }
     }
@@ -180,22 +186,33 @@ struct WebPreviewView: View {
 
     private func captureSnapshot(_ id: UUID) async {
         let captureURL = browser.currentURL ?? url
-        let data: Data
+        let result: (pngData: Data, domIndex: DOMSnapshotIndex?)
         do {
-            data = try await browser.capture()
+            result = try await browser.capture()
         } catch {
             guard !Task.isCancelled, captureID == id else { return }
             snapshotError = "Couldn’t capture the page. \(error.localizedDescription)"
             captureID = nil
             return
         }
-        guard !Task.isCancelled, captureID == id, session.document?.kind == .webURL(url) else { return }
+        guard !Task.isCancelled, captureID == id, session.webBrowser === browser,
+              session.document?.kind == .webURL(url) else { return }
         session.clearWebAnnotations()
-        let capture = WebSnapshot(pngData: data, url: captureURL, viewport: viewport)
+        let capture = WebSnapshot(pngData: result.pngData, url: captureURL, viewport: viewport, domIndex: result.domIndex)
         snapshot = capture
         session.webSnapshot = capture
-        session.recordSnapshot(data)
+        bindElementResolver()
+        session.recordSnapshot(result.pngData)
         captureID = nil
+    }
+
+    private func bindElementResolver() {
+        guard session.webBrowser === browser else { return }
+        if annotating, let index = snapshot?.domIndex {
+            session.resolveWebElement = { index.element(for: $0) }
+        } else {
+            session.resolveWebElement = nil
+        }
     }
 }
 
@@ -208,6 +225,7 @@ struct WebSnapshot {
     let pngData: Data
     let url: URL
     let viewport: WebViewport
+    let domIndex: DOMSnapshotIndex?
 }
 
 enum WebViewport: String, CaseIterable {
@@ -264,20 +282,440 @@ final class WebBrowser {
         webView?.load(URLRequest(url: url))
     }
 
-    func capture() async throws -> Data {
+    func capture() async throws -> (pngData: Data, domIndex: DOMSnapshotIndex?) {
         guard canCapture, let webView, !webView.bounds.isEmpty else { throw SnapshotError.unavailable }
+        let url = webView.url
         let configuration = WKSnapshotConfiguration()
         configuration.rect = webView.bounds
+        let domJSON = try? await webView.callAsyncJavaScript(
+            Self.collectDOM, arguments: [:], in: nil, contentWorld: LiveWebView.Coordinator.shortcutWorld
+        ) as? String
+        try Task.checkCancellation()
         // WebKit renders the point-sized rect at the window's backing scale.
         let image = try await webView.takeSnapshot(configuration: configuration)
         let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
         let bitmap = bitmaps.max { $0.pixelsWide < $1.pixelsWide }
             ?? image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))
-        guard let data = bitmap?.representation(using: .png, properties: [:]) else {
+        guard let bitmap, let data = bitmap.representation(using: .png, properties: [:]) else {
             throw SnapshotError.unavailable
         }
-        return data
+        let domIndex = !webView.isLoading && webView.url == url && webView.bounds == configuration.rect
+            ? domJSON.flatMap {
+                DOMSnapshotIndex.parse(jsonData: Data($0.utf8),
+                                       pixelSize: CGSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+            }
+            : nil
+        return (data, domIndex)
     }
+
+    private static let collectDOM = #"""
+        const viewportWidth = window.innerWidth;
+        const viewportHeight = window.innerHeight;
+        const skipped = new Set(["head", "script", "style", "meta", "link", "noscript", "template"]);
+        const meaningful = /^(a|button|input|select|textarea|label|summary|img|svg|h[1-6])$/;
+        const blockingTags = new Set(["button", "input", "select", "textarea", "img", "svg", "canvas", "video", "iframe"]);
+        const identifier = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
+        const limit = 400;
+        const buckets = [[], [], []];
+        const styleCache = new WeakMap();
+        const styleOf = element => {
+            let style = styleCache.get(element);
+            if (!style) {
+                style = getComputedStyle(element);
+                styleCache.set(element, style);
+            }
+            return style;
+        };
+
+        const composedParent = node => {
+            if (!node) return null;
+            if (node.parentElement) return node.parentElement;
+            const parent = node.parentNode;
+            return parent && parent.nodeType === Node.DOCUMENT_FRAGMENT_NODE && parent.host ? parent.host : null;
+        };
+
+        const composedContains = (ancestor, node) => {
+            for (let cur = node; cur; ) {
+                if (cur === ancestor) return true;
+                if (cur.parentNode) {
+                    cur = cur.parentNode;
+                } else if (cur.host) {
+                    cur = cur.host;
+                } else {
+                    return false;
+                }
+            }
+            return false;
+        };
+
+        const deepElementsFromPoint = (x, y) => {
+            const result = [];
+            const seen = new Set();
+            const visitedRoots = new Set();
+            const walkRoot = root => {
+                if (!root || visitedRoots.has(root) || typeof root.elementsFromPoint !== "function") return;
+                visitedRoots.add(root);
+                const hits = root.elementsFromPoint(x, y) || [];
+                for (const hit of hits) {
+                    if (hit.shadowRoot && !visitedRoots.has(hit.shadowRoot)) walkRoot(hit.shadowRoot);
+                    if (!seen.has(hit)) {
+                        seen.add(hit);
+                        result.push(hit);
+                    }
+                }
+            };
+            walkRoot(document);
+            return result;
+        };
+
+        const clean = (value, length) => (value ?? "")
+            .slice(0, length * 2).replace(/\s+/g, " ").trim().slice(0, length).toWellFormed();
+
+        const cssEscape = value => {
+            if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value);
+            return value.replace(/([^\w-])/g, "\\$1");
+        };
+
+        const localSelectorFor = element => {
+            const tag = element.localName;
+            const root = element.getRootNode();
+            const isUnique = selector => {
+                try { return root.querySelectorAll(selector).length === 1; } catch { return false; }
+            };
+            const id = element.id;
+            if (id && id.length <= 64) {
+                const escapedID = cssEscape(id);
+                const idSelector = tag + "#" + escapedID;
+                if (idSelector.length <= 140 && isUnique("#" + escapedID)) {
+                    return idSelector.toWellFormed();
+                }
+            }
+            let fallbackAttr = null;
+            for (const attribute of ["data-testid", "data-test", "name"]) {
+                const value = element.getAttribute(attribute);
+                if (value && value.length <= 64 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value)) {
+                    const selector = tag + "[" + attribute + "='" + value.replace(/['\\]/g, "\\$&") + "']";
+                    if (selector.length <= 140) {
+                        if (isUnique(selector)) return selector.toWellFormed();
+                        if (!fallbackAttr) fallbackAttr = selector.toWellFormed();
+                    }
+                }
+            }
+            const classes = [];
+            for (let i = 0; i < 16 && i < element.classList.length; i++) {
+                const name = element.classList[i];
+                if (name.length <= 28 && identifier.test(name)) classes.push(name);
+                if (classes.length === 2) break;
+            }
+            if (classes.length) {
+                const classSelector = tag + classes.map(name => "." + name).join("");
+                if (isUnique(classSelector) || !fallbackAttr) return classSelector;
+            }
+            return fallbackAttr || tag;
+        };
+
+        const selectorFor = element => {
+            const chain = [localSelectorFor(element)];
+            let cur = element;
+            for (let depth = 0; depth < 4; depth++) {
+                const root = cur.getRootNode();
+                if (!(root instanceof ShadowRoot) || !root.host) break;
+                chain.unshift(localSelectorFor(root.host));
+                cur = root.host;
+            }
+            while (chain.length > 1 && chain.join(" >>> ").length > 140) {
+                chain.shift();
+            }
+            return chain.join(" >>> ").slice(0, 140).toWellFormed();
+        };
+
+        const directText = element => {
+            let text = "";
+            let count = 0;
+            for (let node = element.firstChild; node && count < 16 && text.length < 160;
+                 node = node.nextSibling, count++) {
+                if (node.nodeType === Node.TEXT_NODE) text += node.data.slice(0, 160 - text.length);
+            }
+            return clean(text, 80);
+        };
+
+        const textFor = element => {
+            const text = directText(element);
+            if (text || element.childElementCount !== 1) return text;
+            const child = element.firstElementChild;
+            if (!child.getClientRects().length) return "";
+            const style = styleOf(child);
+            return style.visibility === "visible" && style.opacity !== "0" ? directText(child) : "";
+        };
+
+        const isVisiblyBlocking = element => {
+            const tag = element.localName;
+            if (tag === "html" || tag === "body") return false;
+            const style = styleOf(element);
+            if (style.visibility !== "visible" || style.opacity === "0" || style.pointerEvents === "none") return false;
+            if (blockingTags.has(tag)) return true;
+            if (style.backgroundImage && style.backgroundImage !== "none") return true;
+            const bg = style.backgroundColor;
+            if (bg && bg !== "transparent") {
+                const match = bg.match(/rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+(?:\s*,\s*([\d.]+))?\s*\)/);
+                if (!match) return true;
+                const alpha = match[1] === undefined ? 1 : parseFloat(match[1]);
+                if (alpha > 0.05) return true;
+            }
+            return false;
+        };
+
+        const visibleRectFor = element => {
+            const r = element.getBoundingClientRect();
+            let left = Math.max(0, r.left);
+            let top = Math.max(0, r.top);
+            let right = Math.min(viewportWidth, r.right);
+            let bottom = Math.min(viewportHeight, r.bottom);
+            if (right <= left || bottom <= top) return null;
+
+            const selfStyle = styleOf(element);
+            let fixed = selfStyle.position === "fixed";
+            let absolute = selfStyle.position === "absolute";
+            for (let parent = composedParent(element); parent && parent !== document.documentElement;
+                 parent = composedParent(parent)) {
+                const ps = styleOf(parent);
+                if (ps.display === "none" || ps.opacity === "0" || ps.contentVisibility === "hidden") return null;
+                const isCB = ps.transform !== "none" || ps.filter !== "none" || ps.perspective !== "none" ||
+                    /paint|layout|strict|content/.test(ps.contain || "");
+                if (fixed) {
+                    if (!isCB) continue;
+                    fixed = false;
+                } else if (absolute) {
+                    if (ps.position === "static" && !isCB) continue;
+                    absolute = false;
+                }
+                const clipX = /(hidden|clip|scroll|auto)/.test(ps.overflowX);
+                const clipY = /(hidden|clip|scroll|auto)/.test(ps.overflowY);
+                if (clipX || clipY) {
+                    const pr = parent.getBoundingClientRect();
+                    if (clipX) {
+                        left = Math.max(left, pr.left);
+                        right = Math.min(right, pr.right);
+                    }
+                    if (clipY) {
+                        top = Math.max(top, pr.top);
+                        bottom = Math.min(bottom, pr.bottom);
+                    }
+                    if (right <= left || bottom <= top) return null;
+                }
+                if (ps.position === "fixed") {
+                    fixed = true;
+                    absolute = false;
+                } else if (ps.position === "absolute") {
+                    absolute = true;
+                }
+            }
+            return { x: left, y: top, width: right - left, height: bottom - top };
+        };
+
+        const isFullyOccluded = (element, rect) => {
+            if (styleOf(element).pointerEvents === "none") return false;
+            const clampX = x => Math.max(0.5, Math.min(viewportWidth - 0.5, x));
+            const clampY = y => Math.max(0.5, Math.min(viewportHeight - 0.5, y));
+            const cx = clampX(rect.x + rect.width / 2);
+            const cy = clampY(rect.y + rect.height / 2);
+            const points = [[cx, cy]];
+            if (rect.width >= 4 && rect.height >= 4) {
+                const dx = Math.min(2, rect.width * 0.2);
+                const dy = Math.min(2, rect.height * 0.2);
+                points.push(
+                    [clampX(rect.x + dx), clampY(rect.y + dy)],
+                    [clampX(rect.x + rect.width - dx), clampY(rect.y + dy)],
+                    [clampX(rect.x + dx), clampY(rect.y + rect.height - dy)],
+                    [clampX(rect.x + rect.width - dx), clampY(rect.y + rect.height - dy)]
+                );
+            }
+            for (const [px, py] of points) {
+                const stack = deepElementsFromPoint(px, py);
+                let blocked = false;
+                for (const hit of stack) {
+                    if (composedContains(element, hit) || composedContains(hit, element)) break;
+                    if (isVisiblyBlocking(hit)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) return false;
+            }
+            return true;
+        };
+
+        const visited = new Set();
+        let nextOrder = 0;
+        const consider = element => {
+            if (!element || !(element instanceof Element) || visited.has(element)) return false;
+            visited.add(element);
+            const tag = element.localName;
+            if (tag === "html" || tag === "body" || skipped.has(tag)) return false;
+            const style = styleOf(element);
+            if (style.display === "none" || style.opacity === "0" ||
+                style.contentVisibility === "hidden" || style.visibility !== "visible") return false;
+            const rect = visibleRectFor(element);
+            if (!rect) return false;
+            const role = clean(element.getAttribute("role"), 48);
+            const priority = role || meaningful.test(tag) ? 2 : 0;
+            const text = priority || buckets[1].length < limit ? textFor(element) : "";
+            const bucket = buckets[priority || (text ? 1 : 0)];
+            if (bucket.length >= limit) return false;
+            if (isFullyOccluded(element, rect)) return false;
+            const associatedLabel = element.labels?.[0];
+            const label = clean(element.getAttribute("aria-label"), 80) ||
+                          clean(element.getAttribute("alt"), 80) ||
+                          clean(element.getAttribute("placeholder"), 80) ||
+                          (associatedLabel ? textFor(associatedLabel) : "");
+            bucket.push({
+                element,
+                order: nextOrder++,
+                tag,
+                selector: selectorFor(element),
+                role,
+                label,
+                text,
+                rect,
+                coveredBy: []
+            });
+            return true;
+        };
+
+        const deadline = performance.now() + 8;
+
+        // Pass 1: viewport-first hit grid (piercing open shadow roots) so visible controls
+        // are always grounded even when preceded by thousands of empty nodes.
+        if (viewportWidth > 0 && viewportHeight > 0) {
+            const cols = 14;
+            const rows = 10;
+            for (let r = 0; r < rows && buckets[2].length < limit; r++) {
+                if (performance.now() >= deadline) break;
+                const py = ((r + 0.5) / rows) * viewportHeight;
+                for (let c = 0; c < cols && buckets[2].length < limit; c++) {
+                    const px = ((c + 0.5) / cols) * viewportWidth;
+                    const hits = deepElementsFromPoint(px, py);
+                    for (let h = 0; h < Math.min(hits.length, 3); h++) {
+                        let cur = hits[h];
+                        for (let depth = 0; cur && depth < 5; depth++, cur = composedParent(cur)) {
+                            consider(cur);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: fast native interactive control sweep (handles small controls between grid lines).
+        if (buckets[2].length < limit && performance.now() < deadline) {
+            const controls = document.querySelectorAll(
+                "button, a[href], input, select, textarea, label, summary, img, [role]"
+            );
+            for (let i = 0; i < controls.length && i < 600 && buckets[2].length < limit; i++) {
+                if (i % 16 === 0 && performance.now() >= deadline) break;
+                const el = controls[i];
+                if (visited.has(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0 || r.left >= viewportWidth || r.top >= viewportHeight ||
+                    r.right <= 0 || r.bottom <= 0) continue;
+                consider(el);
+            }
+        }
+
+        // Pass 3: bounded document-order traversal (including slots and shadow roots).
+        const pending = [{ element: document.documentElement, siblings: false }];
+        for (let steps = 0; pending.length && steps < 2500 && buckets[2].length < limit; steps++) {
+            if (steps >= 16 && steps % 4 === 0 && performance.now() >= deadline) break;
+            const { element, siblings } = pending.pop();
+            if (siblings && element.nextElementSibling) {
+                pending.push({ element: element.nextElementSibling, siblings: true });
+            }
+            const tag = element.localName;
+            if (skipped.has(tag)) continue;
+            const style = styleOf(element);
+            if (style.display === "none" || style.opacity === "0" || style.contentVisibility === "hidden") continue;
+
+            if (element instanceof HTMLSlotElement) {
+                const assigned = element.assignedNodes();
+                if (assigned.length) {
+                    for (let i = Math.min(assigned.length, 2500) - 1; i >= 0; i--) {
+                        if (assigned[i] instanceof Element) pending.push({ element: assigned[i], siblings: false });
+                    }
+                } else if (element.firstElementChild) {
+                    pending.push({ element: element.firstElementChild, siblings: true });
+                }
+            } else {
+                const child = (element.shadowRoot ?? element).firstElementChild;
+                if (child) pending.push({ element: child, siblings: true });
+            }
+            consider(element);
+        }
+
+        const topHost = node => {
+            let cur = node;
+            while (cur) {
+                const root = cur.getRootNode();
+                if (root instanceof ShadowRoot && root.host) cur = root.host;
+                else break;
+            }
+            return cur;
+        };
+        const compareDOM = (a, b) => {
+            if (a.element === b.element) return 0;
+            const pos = a.element.compareDocumentPosition(b.element);
+            if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+            if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+            const ha = topHost(a.element);
+            const hb = topHost(b.element);
+            if (ha !== hb) {
+                const hpos = ha.compareDocumentPosition(hb);
+                if (hpos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+                if (hpos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+            }
+            return a.order - b.order;
+        };
+
+        const selected = buckets.reverse().flat().slice(0, limit).sort(compareDOM);
+
+        // Compute front-to-back stacking evidence for overlapping non-ancestor elements.
+        let pairChecks = 0;
+        for (let i = 0; i < selected.length && pairChecks < 250; i++) {
+            const a = selected[i];
+            const ar = a.rect;
+            for (let j = i + 1; j < selected.length && pairChecks < 250; j++) {
+                const b = selected[j];
+                const br = b.rect;
+                const ix1 = Math.max(ar.x, br.x);
+                const iy1 = Math.max(ar.y, br.y);
+                const ix2 = Math.min(ar.x + ar.width, br.x + br.width);
+                const iy2 = Math.min(ar.y + ar.height, br.y + br.height);
+                if (ix2 <= ix1 || iy2 <= iy1) continue;
+                if (composedContains(a.element, b.element) || composedContains(b.element, a.element)) continue;
+                pairChecks++;
+                const cx = Math.max(0.5, Math.min(viewportWidth - 0.5, (ix1 + ix2) / 2));
+                const cy = Math.max(0.5, Math.min(viewportHeight - 0.5, (iy1 + iy2) / 2));
+                const stack = deepElementsFromPoint(cx, cy);
+                let posA = -1;
+                let posB = -1;
+                for (let k = 0; k < stack.length; k++) {
+                    const hit = stack[k];
+                    if (posA === -1 && composedContains(a.element, hit)) posA = k;
+                    if (posB === -1 && composedContains(b.element, hit)) posB = k;
+                    if (posA !== -1 && posB !== -1) break;
+                }
+                if (posA !== -1 && (posB === -1 || posA < posB) && isVisiblyBlocking(a.element)) {
+                    b.coveredBy.push(i);
+                } else if (posB !== -1 && (posA === -1 || posB < posA) && isVisiblyBlocking(b.element)) {
+                    a.coveredBy.push(j);
+                }
+            }
+        }
+
+        const elements = selected.map(({ tag, selector, role, label, text, rect, coveredBy }) => ({
+            tag, selector, role, label, text, rect,
+            ...(coveredBy.length ? { coveredBy } : {})
+        }));
+        return JSON.stringify({ viewportWidth, viewportHeight, elements });
+        """#
 
     private enum SnapshotError: LocalizedError {
         case unavailable

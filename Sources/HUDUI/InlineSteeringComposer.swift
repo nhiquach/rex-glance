@@ -10,12 +10,24 @@ struct InlineSteeringComposer: View {
             Image(systemName: "text.bubble")
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 4)
-            TextField("Add a steering note…", text: $session.queue.draftText, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .focused($focused)
-                .onSubmit { session.queue.commit() }
-                .accessibilityLabel("Steering note")
+            VStack(alignment: .leading, spacing: 5) {
+                if let element = session.queue.draft?.element, !element.summary.isEmpty {
+                    Label(element.summary, systemImage: "viewfinder")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.primary.opacity(0.07), in: Capsule())
+                        .help(elementTooltip(element))
+                }
+                TextField("Add a steering note…", text: $session.queue.draftText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...5)
+                    .focused($focused)
+                    .onSubmit { session.queue.commit() }
+                    .accessibilityLabel("Steering note")
+            }
             Button("Queue") { session.queue.commit() }
                 .buttonStyle(.borderless)
                 .disabled(session.queue.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -30,6 +42,12 @@ struct InlineSteeringComposer: View {
                 .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1)
         }
         .task(id: session.queue.draft?.id) { focused = true }
+    }
+
+    private func elementTooltip(_ element: DOMElementInfo) -> String {
+        let selector = element.selector.isEmpty ? element.tag : element.selector
+        guard let rect = element.rect else { return selector }
+        return "\(selector)\n(x: \(rect.x), y: \(rect.y), \(rect.width) × \(rect.height) px)"
     }
 }
 
@@ -48,7 +66,7 @@ struct InlineNoteBadge: View {
                 .background(Color.accentColor.opacity(0.15), in: Capsule())
         }
         .buttonStyle(.plain)
-        .help("Edit queued note")
+        .help(note.element.map(\.summary).flatMap { $0.isEmpty ? nil : "Edit queued note\n\($0)" } ?? "Edit queued note")
     }
 }
 

@@ -77,6 +77,11 @@ struct HUDContentView: View {
                     modeButton("Diff", selected: session.usesCode && navigation.isDiff, help: "Show diff (D)", action: session.showDiff)
                 }
                 modeButton("File", selected: session.usesCode && !navigation.isDiff, help: "Show raw file", action: session.showFile)
+                if session.canSplitDiff {
+                    modeButton("Split", selected: session.splitDiff, help: "Toggle split diff (S)") {
+                        session.splitDiff.toggle()
+                    }
+                }
                 if session.usesCode {
                     modeButton("Wrap", selected: session.wrapLines, help: "Toggle line wrap (W)") {
                         session.wrapLines.toggle()
@@ -232,7 +237,11 @@ struct HUDContentView: View {
             } else if session.showsPreview, let markdown = session.preview?.markdown {
                 MarkdownPreviewView(markdown: markdown)
             } else if let navigation = session.navigation {
-                CodeDiffView(session: session, navigation: navigation)
+                if session.usesSplitDiff {
+                    SplitDiffView(session: session, navigation: navigation)
+                } else {
+                    CodeDiffView(session: session, navigation: navigation)
+                }
             } else {
                 HUDStatusView(icon: nil, title: "Preparing preview…", detail: nil)
             }

@@ -354,12 +354,13 @@ final class HUDSession {
         }
         if usesCode, let navigation, let row = navigation.selectionEnd {
             let selected = navigation.selectedRows.compactMap(\.line)
+            let isOldOnly = !selected.isEmpty && selected.allSatisfy { $0.kind == .deletion }
             let new = selected.compactMap(\.newLineNumber)
-            let lines = new.isEmpty ? selected.compactMap(\.oldLineNumber) : new
+            let lines = isOldOnly ? selected.compactMap(\.oldLineNumber) : (new.isEmpty ? selected.compactMap(\.oldLineNumber) : new)
             if let first = lines.min(), let last = lines.max() {
-                let firstSymbol = new.isEmpty ? nil : preview?.syntax.symbol(at: first)
+                let firstSymbol = (isOldOnly || new.isEmpty) ? nil : preview?.syntax.symbol(at: first)
                 let symbol = firstSymbol == preview?.syntax.symbol(at: last) ? firstSymbol : nil
-                begin(.lines(start: first, end: last, symbol: symbol), row: row)
+                begin(.lines(start: first, end: last, symbol: symbol, side: isOldOnly ? .old : nil), row: row)
                 return
             }
         }
@@ -384,7 +385,7 @@ final class HUDSession {
         }
         if let draft = queue.draft {
             let sameCandidate = isNoteInCurrentCandidate(noteID: draft.id, path: draft.path)
-            guard !sameCandidate || draft.anchor != anchor || draft.path != notePath else { return }
+            guard !sameCandidate || draft.anchor != anchor || draft.path != notePath || composerRow != row else { return }
             queue.commit()
         }
         queue.begin(path: notePath, anchor: anchor, element: element)

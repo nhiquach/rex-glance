@@ -10,29 +10,22 @@ struct CodeDiffView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var rowFrames: [CodeNavigation.RowID: CGRect] = [:]
     @State private var dragOrigin: CodeNavigation.RowID?
+    @State private var inlineHighlights: [Int: [Int: [NSRange]]] = [:]
 
     private static let coordinateSpace = "glanceCodeRows"
-    private static let composerID = "glanceCodeComposer"
 
-    private var codeFont: Font {
-        RexThemeLoader.swiftUIFont(family: appearance.fontFamily, size: appearance.fontSize)
+    private var presentation: CodeRowPresentation {
+        CodeRowPresentation(session: session, navigation: navigation, appearance: appearance,
+                            palette: palette, colorScheme: colorScheme)
     }
 
-    private var gutterWidth: CGFloat {
-        max(44, 4 * max(10, appearance.fontSize - 1))
+    private func highlights(for id: CodeNavigation.RowID) -> [NSRange] {
+        guard case let .change(hunk, offset) = id else { return [] }
+        return inlineHighlights[hunk]?[offset] ?? []
     }
 
     private var codeInset: CGFloat {
-        (gutterWidth + 3) * (navigation.isDiff ? 2 : 1) + 21
-    }
-
-    private var resolvedNSFont: NSFont {
-        let family = RexThemeLoader.resolveFontFamily(appearance.fontFamily)
-        if family == HUDAppearanceSettings.systemFontFamily {
-            return NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
-        }
-        return NSFont(name: family, size: appearance.fontSize)
-            ?? NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
+        (presentation.gutterWidth + 3) * (navigation.isDiff ? 2 : 1) + 21
     }
 
     private var widestRowWidth: CGFloat {
@@ -49,7 +42,7 @@ struct CodeDiffView: View {
                 longest.sort { $0.utf16 > $1.utf16 }
             }
         }
-        let attrs: [NSAttributedString.Key: Any] = [.font: resolvedNSFont]
+        let attrs: [NSAttributedString.Key: Any] = [.font: presentation.resolvedNSFont]
         let maxTextWidth = longest.map { ceil(($0.text as NSString).size(withAttributes: attrs).width) }.max() ?? 0
         return ceil(codeInset + maxTextWidth + 28)
     }
@@ -64,7 +57,7 @@ struct CodeDiffView: View {
                         ForEach(navigation.rows) { row in
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(session.callouts(above: row)) { callout in
-                                    calloutCard(callout, width: viewportWidth)
+                                    presentation.calloutCard(callout, width: viewportWidth, inset: codeInset)
                                 }
                                 rowView(row, width: contentWidth, viewportWidth: viewportWidth)
                             }
@@ -77,53 +70,25 @@ struct CodeDiffView: View {
                     .frame(width: contentWidth, alignment: .leading)
                 }
                 .defaultScrollAnchor(.topLeading)
-                .onAppear { revealCursor(using: proxy) }
-                .onChange(of: session.scrollRequest) { revealCursor(using: proxy) }
-                .onChange(of: session.queue.draft?.id) {
-                    guard session.composerRow != nil, session.queue.draft != nil else { return }
-                    proxy.scrollTo(Self.composerID, anchor: .bottomLeading)
+                .onAppear {
+                    if session.queue.draft != nil, session.composerRow != nil {
+                        revealComposer(using: proxy)
+                    } else {
+                        revealCursor(using: proxy)
+                    }
                 }
+                .onChange(of: session.scrollRequest) { revealCursor(using: proxy) }
+                .onChange(of: session.queue.draft?.id) { revealComposer(using: proxy) }
             }
         }
-        .font(codeFont)
-        .foregroundStyle(palette?.content.swiftUIColor
-            ?? (colorScheme == .dark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.18)))
-        .background(palette?.terminalBackground.swiftUIColor
-            ?? (colorScheme == .dark ? Color.black.opacity(0.22) : Color.white))
-    }
-
-    private func calloutCard(_ callout: AgentCallout, width: CGFloat) -> some View {
-        let appearance: (icon: String, tint: Color) = switch callout.severity {
-        case .info: ("sparkles", .blue)
-        case .warning: ("exclamationmark.triangle", .orange)
-        case .question: ("questionmark.circle", .purple)
+        .font(presentation.codeFont)
+        .foregroundStyle(presentation.contentColor)
+        .background(presentation.terminalBackground)
+        .task(id: navigation.hunks) {
+            let hunks = navigation.hunks
+            let highlights = await Task.detached { InlineDiff.unifiedHighlights(for: hunks) }.value
+            if !Task.isCancelled { inlineHighlights = highlights }
         }
-        let span = callout.startLine == callout.endLine
-            ? "L\(callout.startLine)" : "L\(callout.startLine)–\(callout.endLine)"
-        let inset = codeInset
-        return HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: appearance.icon)
-                .foregroundStyle(appearance.tint)
-                .accessibilityLabel(Text(callout.severity.rawValue.capitalized))
-            Text(span)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(appearance.tint.opacity(0.14), in: Capsule())
-            Text(verbatim: callout.message)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.system(size: 12))
-        .padding(8)
-        .frame(width: max(120, width - inset - 13), alignment: .leading)
-        .background(appearance.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
-        .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { session.selectCallout(callout) })
-        .accessibilityAction(named: Text("Select lines")) { session.selectCallout(callout) }
-        .help("Select lines for feedback (C)")
-        .padding(.leading, inset)
-        .padding(.vertical, 4)
     }
 
     private func revealCursor(using proxy: ScrollViewProxy) {
@@ -132,70 +97,42 @@ struct CodeDiffView: View {
         }
     }
 
+    private func revealComposer(using proxy: ScrollViewProxy) {
+        guard session.queue.draft != nil, let row = session.composerRow else { return }
+        proxy.scrollTo(row, anchor: .bottomLeading)
+        proxy.scrollTo(CodeRowPresentation.composerID, anchor: .bottomLeading)
+    }
+
     @ViewBuilder
     private func rowView(_ row: CodeNavigation.Row, width: CGFloat, viewportWidth: CGFloat) -> some View {
         switch row.id {
         case let .hunk(index):
-            let hunk = navigation.hunks[index]
-            Text("@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@  \(hunk.headerContext ?? "")")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(palette?.contentSecondary.swiftUIColor ?? .secondary)
-                .padding(.horizontal, 12)
-                .frame(width: width, alignment: .leading)
-                .frame(minHeight: 24)
-                .background(palette?.surfaceRaised.swiftUIColor
-                    ?? (colorScheme == .dark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0)))
+            presentation.hunkHeader(navigation.hunks[index], width: width)
         case let .fold(range):
-            let expanded = navigation.isExpanded(row.id)
-            let label = "\(range.count) unchanged \(range.count == 1 ? "line" : "lines")"
-            Button { session.toggleFold(row.id) } label: {
-                Text(expanded ? "Hide \(label)" : "⋯ \(label) ⋯")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 13)
-                    .frame(width: width, alignment: .leading)
-                    .frame(minHeight: 24)
-                    .background(navigation.cursor == row.id ? Color.accentColor.opacity(0.23) : .primary.opacity(0.045))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(expanded ? "Collapse unchanged lines (Space)" : "Expand unchanged lines (Space)")
+            presentation.foldButton(row.id, range: range, width: width)
         case .file, .change:
             if let line = row.line {
                 lineView(row, line: line, width: width)
-                rowNotes(row, line: line, width: viewportWidth)
+                presentation.rowNotes(row, line: line, width: viewportWidth, inset: codeInset)
             }
         }
     }
 
     private func lineView(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 0) {
-            if navigation.isDiff { gutter(line.oldLineNumber) }
-            gutter(line.newLineNumber)
+            if navigation.isDiff { presentation.gutter(line.oldLineNumber) }
+            presentation.gutter(line.newLineNumber)
             Text(line.kind == .addition ? "+" : line.kind == .deletion ? "−" : "")
-                .foregroundStyle(line.kind == .deletion
-                    ? (palette?.danger.swiftUIColor ?? (colorScheme == .dark ? Color.red : Color(red: 0.78, green: 0.14, blue: 0.16)))
-                    : (palette?.success.swiftUIColor ?? (colorScheme == .dark ? Color.green : Color(red: 0.10, green: 0.50, blue: 0.22))))
+                .foregroundStyle(presentation.markerColor(line.kind))
                 .frame(width: 20)
-            highlightedText(line, id: row.id)
+            presentation.highlightedText(line, id: row.id, ranges: highlights(for: row.id))
                 .fixedSize(horizontal: !session.wrapLines, vertical: true)
                 .frame(maxWidth: session.wrapLines ? .infinity : nil, alignment: .leading)
                 .padding(.trailing, 14)
         }
         .frame(width: width, alignment: .leading)
         .frame(minHeight: 19)
-        .background {
-            if navigation.isSelected(row.id) {
-                (palette?.accent.swiftUIColor ?? Color.accentColor)
-                    .opacity(navigation.hasExplicitSelection ? 0.22 : 0.10)
-            } else if line.kind == .addition {
-                palette?.successContainer.swiftUIColor
-                    ?? (colorScheme == .dark ? Color.green.opacity(0.13) : Color(red: 0.88, green: 0.98, blue: 0.90))
-            } else if line.kind == .deletion {
-                palette?.dangerContainer.swiftUIColor
-                    ?? (colorScheme == .dark ? Color.red.opacity(0.14) : Color(red: 1.0, green: 0.91, blue: 0.91))
-            }
-        }
+        .background(presentation.lineBackground(line.kind, id: row.id))
         .contentShape(Rectangle())
         .background {
             GeometryReader { geometry in
@@ -225,30 +162,144 @@ struct CodeDiffView: View {
         }
     }
 
-    private func gutter(_ number: Int?) -> some View {
-        Text(number.map(String.init) ?? "")
-            .font(.system(size: max(10, appearance.fontSize - 1), design: .monospaced))
-            .foregroundStyle(palette?.contentSecondary.swiftUIColor ?? .secondary)
-            .monospacedDigit()
-            .frame(width: gutterWidth, alignment: .trailing)
-            .padding(.trailing, 3)
-            .accessibilityHidden(true)
+    private struct LineFrames: PreferenceKey {
+        static let defaultValue: [CodeNavigation.RowID: CGRect] = [:]
+        static func reduce(value: inout [CodeNavigation.RowID: CGRect], nextValue: () -> [CodeNavigation.RowID: CGRect]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+        }
+    }
+}
+
+@MainActor
+struct CodeRowPresentation {
+    let session: HUDSession
+    let navigation: CodeNavigation
+    let appearance: HUDAppearanceSettings
+    let palette: RexThemePalette?
+    let colorScheme: ColorScheme
+
+    static let composerID = "glanceCodeComposer"
+    private static let inlineChanged = NSAttributedString.Key("GlanceInlineChanged")
+    private var isDark: Bool { colorScheme == .dark }
+
+    var codeFont: Font {
+        RexThemeLoader.swiftUIFont(family: appearance.fontFamily, size: appearance.fontSize)
+    }
+    var resolvedNSFont: NSFont {
+        let family = RexThemeLoader.resolveFontFamily(appearance.fontFamily)
+        if family == HUDAppearanceSettings.systemFontFamily {
+            return NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
+        }
+        return NSFont(name: family, size: appearance.fontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
+    }
+    var gutterWidth: CGFloat { max(44, 4 * max(10, appearance.fontSize - 1)) }
+    var contentColor: Color {
+        palette?.content.swiftUIColor
+            ?? (isDark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.18))
+    }
+    var terminalBackground: Color {
+        palette?.terminalBackground.swiftUIColor ?? (isDark ? .black.opacity(0.22) : .white)
+    }
+    var secondaryColor: Color { palette?.contentSecondary.swiftUIColor ?? .secondary }
+    var raisedBackground: Color {
+        palette?.surfaceRaised.swiftUIColor
+            ?? (isDark ? Color.accentColor.opacity(0.12) : Color(red: 0.93, green: 0.96, blue: 1.0))
+    }
+    private var accentColor: Color { palette?.accent.swiftUIColor ?? .accentColor }
+
+    func markerColor(_ kind: DiffLineKind) -> Color {
+        switch kind {
+        case .context: secondaryColor
+        case .addition:
+            palette?.success.swiftUIColor ?? (isDark ? .green : Color(red: 0.10, green: 0.50, blue: 0.22))
+        case .deletion:
+            palette?.danger.swiftUIColor ?? (isDark ? .red : Color(red: 0.78, green: 0.14, blue: 0.16))
+        }
     }
 
-    private func highlightedText(_ line: DiffLine, id: CodeNavigation.RowID) -> Text {
-        let attributed: NSAttributedString?
-        if let number = line.newLineNumber, number > 0, session.code.indices.contains(number - 1),
-           session.code[number - 1].string == line.displayText {
-            attributed = session.code[number - 1]
-        } else {
-            attributed = session.deletedCode[id]
+    func lineBackground(_ kind: DiffLineKind, id: CodeNavigation.RowID) -> Color {
+        if navigation.isSelected(id) {
+            return accentColor.opacity(navigation.hasExplicitSelection ? 0.22 : 0.10)
         }
-        guard let attributed else { return Text(verbatim: line.displayText) }
-        let resolvedAppearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        switch kind {
+        case .context: return .clear
+        case .addition:
+            return palette?.successContainer.swiftUIColor
+                ?? (isDark ? Color.green.opacity(0.13) : Color(red: 0.88, green: 0.98, blue: 0.90))
+        case .deletion:
+            return palette?.dangerContainer.swiftUIColor
+                ?? (isDark ? Color.red.opacity(0.14) : Color(red: 1.0, green: 0.91, blue: 0.91))
+        }
+    }
+
+    func hunkHeader(_ hunk: DiffHunk, width: CGFloat) -> some View {
+        Text("@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@  \(hunk.headerContext ?? "")")
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(secondaryColor)
+            .padding(.horizontal, 12)
+            .frame(width: width, alignment: .leading)
+            .frame(minHeight: 24)
+            .background(raisedBackground)
+    }
+
+    func foldButton(_ id: CodeNavigation.RowID, range: ClosedRange<Int>, width: CGFloat) -> some View {
+        let expanded = navigation.isExpanded(id)
+        let label = "\(range.count) unchanged \(range.count == 1 ? "line" : "lines")"
+        return Button { session.toggleFold(id) } label: {
+            Text(expanded ? "Hide \(label)" : "⋯ \(label) ⋯")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(secondaryColor)
+                .padding(.horizontal, 13)
+                .frame(width: width, alignment: .leading)
+                .frame(minHeight: 24)
+                .background(navigation.cursor == id ? accentColor.opacity(0.23) : .primary.opacity(0.045))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(expanded ? "Collapse unchanged lines (Space)" : "Expand unchanged lines (Space)")
+    }
+
+    func highlightedText(_ line: DiffLine, id: CodeNavigation.RowID, ranges: [NSRange]) -> Text {
+        let displayText = line.displayText
+        var syntax: NSAttributedString?
+        if let number = line.newLineNumber, number > 0, session.code.indices.contains(number - 1) {
+            syntax = session.code[number - 1]
+        } else {
+            syntax = session.deletedCode[id]
+        }
+        if let candidate = syntax, !candidate.string.utf16.elementsEqual(displayText.utf16) { syntax = nil }
+        if syntax == nil, ranges.isEmpty { return Text(verbatim: displayText) }
+
+        let source = displayText as NSString
+        let bounds = NSRange(location: 0, length: source.length)
+        let styled = syntax ?? NSAttributedString(string: displayText)
+        let attributes: NSAttributedString
+        if ranges.isEmpty {
+            attributes = styled
+        } else {
+            let combined = NSMutableAttributedString(attributedString: styled)
+            for range in ranges {
+                let clipped = NSIntersectionRange(bounds, range)
+                if clipped.length > 0 {
+                    combined.addAttribute(Self.inlineChanged, value: true, range: clipped)
+                }
+            }
+            attributes = combined
+        }
+
+        let emphasis = markerColor(line.kind).opacity(
+            line.kind == .deletion ? (isDark ? 0.34 : 0.24) : (isDark ? 0.32 : 0.22))
+        let resolvedAppearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         var text = AttributedString()
-        let source = attributed.string as NSString
-        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, range, _ in
-            var span = AttributedString(source.substring(with: range))
+        var renderedThrough = 0
+        attributes.enumerateAttributes(in: bounds) { attrs, range, _ in
+            // A syntax boundary can fall inside a composed character. Emit that character once.
+            let end = NSMaxRange(source.rangeOfComposedCharacterSequences(for: range))
+            guard end > renderedThrough else { return }
+            let segment = NSRange(location: renderedThrough, length: end - renderedThrough)
+            renderedThrough = end
+            var span = AttributedString(source.substring(with: segment))
             if let palette {
                 if let styleName = attrs[.glanceSyntaxStyle] as? String,
                    let tokenColor = palette.syntax.color(for: styleName) {
@@ -263,17 +314,65 @@ struct CodeDiffView: View {
                 }
                 span.foregroundColor = Color(nsColor: resolved)
             }
+            if attrs[Self.inlineChanged] != nil { span.backgroundColor = emphasis }
             text.append(span)
         }
         return Text(text)
     }
 
+    func gutter(_ number: Int?, width: CGFloat? = nil) -> some View {
+        Text(number.map(String.init) ?? "")
+            .font(.system(size: max(10, appearance.fontSize - 1), design: .monospaced))
+            .foregroundStyle(secondaryColor)
+            .monospacedDigit()
+            .frame(width: width ?? gutterWidth, alignment: .trailing)
+            .padding(.trailing, 3)
+            .accessibilityHidden(true)
+    }
+
+    func calloutCard(_ callout: AgentCallout, width: CGFloat, inset: CGFloat) -> some View {
+        let appearance: (icon: String, tint: Color) = switch callout.severity {
+        case .info: ("sparkles", .blue)
+        case .warning: ("exclamationmark.triangle", .orange)
+        case .question: ("questionmark.circle", .purple)
+        }
+        let span = callout.startLine == callout.endLine
+            ? "L\(callout.startLine)" : "L\(callout.startLine)–\(callout.endLine)"
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: appearance.icon)
+                .foregroundStyle(appearance.tint)
+                .accessibilityLabel(Text(callout.severity.rawValue.capitalized))
+            Text(span)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(appearance.tint.opacity(0.14), in: Capsule())
+            Text(verbatim: callout.message)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 12))
+        .padding(8)
+        .frame(width: max(120, width - inset - 13), alignment: .leading)
+        .background(appearance.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { session.selectCallout(callout) })
+        .accessibilityAction(named: Text("Select lines")) { session.selectCallout(callout) }
+        .help("Select lines for feedback (C)")
+        .padding(.leading, inset)
+        .padding(.vertical, 4)
+    }
+
     @ViewBuilder
-    private func rowNotes(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat) -> some View {
+    func rowNotes(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat, inset: CGFloat) -> some View {
         let notes = session.queue.notes.filter { note in
-            guard note.path == session.document?.resolvedPath, case let .lines(_, end, _) = note.anchor else { return false }
+            guard note.path == session.document?.resolvedPath,
+                  case let .lines(_, end, _, side) = note.anchor else { return false }
             if let original = session.noteRows[note.id], navigation.hasRow(original) {
                 return original == row.id
+            }
+            if side == .old {
+                return end == line.oldLineNumber && line.kind == .deletion
             }
             return end == line.newLineNumber ||
                 (end == line.oldLineNumber && line.kind == .deletion &&
@@ -289,16 +388,9 @@ struct CodeDiffView: View {
                         .id(Self.composerID)
                 }
             }
-            .frame(width: max(120, width - codeInset - 13), alignment: .leading)
-            .padding(.leading, codeInset)
+            .frame(width: max(120, width - inset - 13), alignment: .leading)
+            .padding(.leading, inset)
             .padding(.vertical, 4)
-        }
-    }
-
-    private struct LineFrames: PreferenceKey {
-        static let defaultValue: [CodeNavigation.RowID: CGRect] = [:]
-        static func reduce(value: inout [CodeNavigation.RowID: CGRect], nextValue: () -> [CodeNavigation.RowID: CGRect]) {
-            value.merge(nextValue(), uniquingKeysWith: { _, next in next })
         }
     }
 }
