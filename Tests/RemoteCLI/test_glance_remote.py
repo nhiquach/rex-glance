@@ -18,6 +18,12 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "scripts/glance-remote"
 TUNNEL = ROOT / "scripts/glance-tunnel.sh"
+REVIEW_ID = "64f2c4b8-41d2-418e-b659-539e2bbae6d9"
+REVIEW_KEY = "build-42"
+FAILED_CROP_WARNING = (
+    "Warning: Upload failed for 2 visual crops. "
+    "No local Mac path was sent for the failed uploads.\n"
+)
 
 
 class RemoteCLITests(unittest.TestCase):
@@ -257,6 +263,194 @@ class RemoteCLITests(unittest.TestCase):
                     else:
                         self.assertEqual(process.stdout, label + "\nLine 5: Check edge cases\n")
 
+    def test_idempotent_review_enqueue(self):
+        receipt = {
+            "reviewID": REVIEW_ID, "idempotencyKey": REVIEW_KEY,
+            "state": "pending", "createdAt": 800000000, "hasParkedDraft": False,
+        }
+        response = {"ok": True, "message": "Review queued", "reviewID": REVIEW_ID,
+                    "reviewReceipt": receipt}
+        args = ["review", "--local", "app.py", "--idempotency-key", REVIEW_KEY]
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                process, request = self.exchange(args + flags, response)
+                self.assert_success(process)
+                self.assertEqual(request["command"], "review")
+                self.assertEqual(request["review"]["idempotencyKey"], REVIEW_KEY)
+                self.assertFalse(request["review"]["wait"])
+                self.assertNotIn("idempotencyKey", request)
+                if flags:
+                    self.assertEqual(json.loads(process.stdout), response)
+                else:
+                    self.assertEqual(process.stdout, f"Review queued\nReview ID: {REVIEW_ID}\n")
+
+    def test_idempotent_review_conflict(self):
+        message = "Idempotency key already used with a different payload."
+        response = {"ok": False, "message": message, "conflict": True, "reviewID": REVIEW_ID}
+        args = ["review", "--local", "other.py", "--idempotency-key", REVIEW_KEY]
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                process, _ = self.exchange(args + flags, response)
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stderr, f"glance-remote: {message}\n")
+                if flags:
+                    self.assertEqual(json.loads(process.stdout), response)
+                else:
+                    self.assertEqual(process.stdout, "")
+
+    def test_review_status_pending(self):
+        socket_override = self.home / "receipt.sock"
+        for lookup, locator in (
+            ([REVIEW_ID.upper()], {"reviewID": REVIEW_ID}),
+            (["--idempotency-key", REVIEW_KEY], {"idempotencyKey": REVIEW_KEY}),
+        ):
+            for parked in (False, True):
+                receipt = {
+                    "reviewID": REVIEW_ID, "idempotencyKey": REVIEW_KEY, "state": "pending",
+                    "createdAt": 800000000, "deadlineAt": 800000060, "hasParkedDraft": parked,
+                }
+                for flags in ([], ["--json"]):
+                    with self.subTest(lookup=lookup, parked=parked, flags=flags):
+                        process, request = self.exchange(
+                            ["review", "status", *lookup, "--socket", str(socket_override), *flags],
+                            {"ok": True, "reviewID": REVIEW_ID, "reviewReceipt": receipt},
+                            path=socket_override,
+                        )
+                        self.assert_success(process)
+                        request.pop("sentAtEpochMs")
+                        self.assertEqual(request, {"command": "review_status", "wait": False, **locator})
+                        if flags:
+                            self.assertEqual(json.loads(process.stdout), receipt)
+                        else:
+                            suffix = " — parked draft" if parked else ""
+                            self.assertEqual(process.stdout, f"Pending ({REVIEW_ID}){suffix}\n")
+
+    def test_review_status_decisions(self):
+        for decision, state, label, code in (
+            ("approved", "completed", "Approved", 0),
+            ("changes_requested", "completed", "Changes requested", 0),
+            ("dismissed", "completed", "Review dismissed", 2),
+            ("timed_out", "expired", "Review timed out", 2),
+        ):
+            result = {"reviewID": REVIEW_ID, "decision": decision, "notes": [],
+                      "formattedNotes": "Line 5: Check edge cases"}
+            receipt = {
+                "reviewID": REVIEW_ID, "idempotencyKey": REVIEW_KEY, "state": state,
+                "createdAt": 800000000, "completedAt": 800000060, "hasParkedDraft": False,
+                "result": result,
+            }
+            for lookup in ([REVIEW_ID], ["--idempotency-key", REVIEW_KEY]):
+                for flags in ([], ["--json"]):
+                    with self.subTest(decision=decision, lookup=lookup, flags=flags):
+                        process, request = self.exchange(
+                            ["review", "status", *lookup, "--wait", "--timeout", "2.5", *flags],
+                            {"ok": True, "reviewID": REVIEW_ID, "reviewReceipt": receipt},
+                        )
+                        self.assertTrue(request["wait"])
+                        self.assertEqual(request["timeoutSeconds"], 2.5)
+                        self.assertEqual(process.returncode, 0 if flags else code, process.stderr)
+                        self.assertEqual(process.stderr, "")
+                        if flags:
+                            self.assertEqual(json.loads(process.stdout), receipt)
+                        else:
+                            self.assertEqual(
+                                process.stdout, f"{label}\nReview ID: {REVIEW_ID}\n{result['formattedNotes']}\n"
+                            )
+
+    def test_review_status_uses_top_level_result_and_json_fallback(self):
+        result = {"reviewID": REVIEW_ID, "decision": "approved", "notes": []}
+        response = {"ok": True, "reviewID": REVIEW_ID, "reviewResult": result}
+        args = ["review", "status", REVIEW_ID]
+        for extra in ({}, {"reviewReceipt": {"reviewID": REVIEW_ID, "state": "completed"}}):
+            with self.subTest(extra=extra):
+                process, _ = self.exchange(args, {**response, **extra})
+                self.assert_success(process)
+                self.assertEqual(process.stdout, f"Approved\nReview ID: {REVIEW_ID}\n")
+        process, _ = self.exchange(args + ["--json"], response)
+        self.assert_success(process)
+        self.assertEqual(json.loads(process.stdout), response)
+
+    def test_review_status_error_uses_stderr_in_both_formats(self):
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                process, _ = self.exchange(
+                    ["review", "status", REVIEW_ID, *flags],
+                    {"ok": False, "message": "Review not found."},
+                )
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stderr, "glance-remote: Review not found.\n")
+                self.assertEqual(process.stdout, "")
+
+    def test_review_status_command_preserves_file_reviews(self):
+        self.env["GLANCE_SERVER"] = "devbox"
+        for args, expected_path in (
+            (["status.py"], "status.py"),
+            (["--", "status"], "status"),
+            (["--local", "status"], "status"),
+        ):
+            with self.subTest(args=args):
+                process, request = self.exchange(["review", *args], {"ok": True})
+                self.assert_success(process)
+                self.assertEqual(request["command"], "review")
+                self.assertEqual(request["review"]["targets"][0]["path"], expected_path)
+                self.assertNotIn("idempotencyKey", request["review"])
+
+    def test_failed_crop_warning_in_review_and_status(self):
+        result = {"reviewID": REVIEW_ID, "decision": "approved", "failedCropCount": 2}
+        receipt = {"reviewID": REVIEW_ID, "state": "completed", "result": result}
+        for args, response, json_value, text in (
+            (["review", "--local", "--wait"], {"ok": True, "reviewResult": result},
+             result, "Approved\n"),
+            (["review", "status", REVIEW_ID], {"ok": True, "reviewReceipt": receipt},
+             receipt, f"Approved\nReview ID: {REVIEW_ID}\n"),
+        ):
+            with self.subTest(args=args):
+                process, _ = self.exchange(args, response)
+                self.assertEqual(process.returncode, 0)
+                self.assertEqual(process.stdout, text)
+                self.assertEqual(process.stderr, FAILED_CROP_WARNING)
+                process, _ = self.exchange(args + ["--json"], response)
+                self.assert_success(process)
+                self.assertEqual(json.loads(process.stdout), json_value)
+
+    def test_nonpositive_or_noninteger_crop_counts_do_not_warn(self):
+        for count in (0, -1, "2", 2.0, True):
+            with self.subTest(count=count):
+                process, _ = self.exchange(
+                    ["review", "--local", "--wait"],
+                    {"ok": True, "reviewResult": {"decision": "approved", "failedCropCount": count}},
+                )
+                self.assert_success(process)
+
+    def test_review_receipt_argument_validation(self):
+        for args, error in (
+            (["review", "status"], "one of the arguments"),
+            (["review", "status", REVIEW_ID, "--idempotency-key", REVIEW_KEY], "not allowed"),
+            (["review", "status", "invalid"], "valid review UUID"),
+            (["review", "status", "--idempotency-key", ""], "non-empty idempotency key"),
+            (["review", "status", "--idempotency-key", " \t"], "non-empty idempotency key"),
+            (["review", "--local", "--idempotency-key", ""], "non-empty idempotency key"),
+            (["review", "--local", "--idempotency-key", " \t"], "non-empty idempotency key"),
+            (["review", "status", REVIEW_ID, "--timeout", "0"], "positive duration"),
+            (["review", "status", REVIEW_ID, "--timeout", "nan"], "positive duration"),
+        ):
+            with self.subTest(args=args):
+                process = self.run_cli(*args)
+                self.assertEqual(process.returncode, 2, process.stderr)
+                self.assertIn("usage:", process.stderr)
+                self.assertIn(error, process.stderr)
+
+    def test_malformed_review_receipt(self):
+        for receipt in ("pending", [], True):
+            with self.subTest(receipt=receipt):
+                process, _ = self.exchange(
+                    ["review", "status", REVIEW_ID],
+                    {"ok": True, "reviewID": REVIEW_ID, "reviewReceipt": receipt},
+                )
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stdout, "")
+                self.assertEqual(process.stderr, "glance-remote: Rex Glance returned an invalid review receipt.\n")
+
     def test_socket_timeout_selection(self):
         main = runpy.run_path(str(CLI))["main"]
         for args, timeout, review_timeout in (
@@ -272,6 +466,27 @@ class RemoteCLITests(unittest.TestCase):
                 _, request, actual_timeout = send.call_args.args
                 self.assertEqual(actual_timeout, timeout)
                 self.assertEqual(request.get("review", {}).get("timeoutSeconds"), review_timeout)
+
+    def test_review_status_socket_timeout_selection(self):
+        main = runpy.run_path(str(CLI))["main"]
+        response = {"ok": True, "reviewReceipt": {"reviewID": REVIEW_ID, "state": "pending"}}
+        for flags, socket_timeout, wire_timeout in (
+            ([], 5, None),
+            (["--timeout", "2.5"], 5, 2.5),
+            (["--wait"], None, None),
+            (["--wait", "--timeout", "2.5"], 17.5, 2.5),
+        ):
+            with self.subTest(flags=flags):
+                send = Mock(return_value=(response, 0.0))
+                with patch.dict(main.__globals__, {"round_trip": send}), patch("sys.stdout"):
+                    self.assertEqual(main(["review", "status", REVIEW_ID, *flags]), 0)
+                _, request, actual_timeout = send.call_args.args
+                self.assertEqual(actual_timeout, socket_timeout)
+                self.assertEqual(request["wait"], "--wait" in flags)
+                if wire_timeout is None:
+                    self.assertNotIn("timeoutSeconds", request)
+                else:
+                    self.assertEqual(request["timeoutSeconds"], wire_timeout)
 
     def test_interrupt_blocking_review(self):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -374,6 +589,12 @@ class RemoteCLITests(unittest.TestCase):
         process = self.run_cli("review", "-h")
         self.assert_success(process)
         self.assertIn("--wait", process.stdout)
+        self.assertIn("--idempotency-key", process.stdout)
+        self.assertIn("glance-remote review status --help", process.stdout)
+        process = self.run_cli("review", "status", "-h")
+        self.assert_success(process)
+        for term in ("REVIEW_ID", "--idempotency-key", "--wait", "--timeout", "--json", "--socket"):
+            self.assertIn(term, process.stdout)
         for args in (
             ["inbox", "bad"], ["open", "--local", "a", "b"],
             ["open", "--local", "--callout", "4-2:invalid"],

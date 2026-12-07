@@ -494,11 +494,12 @@ enum AppCLIRexTests {
         try expectEqual(closed.reviewResult, ReviewResult(reviewID: second.reviewID, decision: .dismissed))
         try expect(!environment.hud.isVisible)
 
-        let thirdTask = Task { await coordinator.handle(.init(command: .review, review: first)) }
-        try await waitUntil { environment.hud.reviewContext?.reviewID == first.reviewID }
+        let third = ReviewRequest(targets: [.init(path: "/third")])
+        let thirdTask = Task { await coordinator.handle(.init(command: .review, review: third)) }
+        try await waitUntil { environment.hud.reviewContext?.reviewID == third.reviewID }
         environment.hud.dismiss()
         let dismissedByHUD = await thirdTask.value
-        try expectEqual(dismissedByHUD.reviewResult, ReviewResult(reviewID: first.reviewID, decision: .dismissed))
+        try expectEqual(dismissedByHUD.reviewResult, ReviewResult(reviewID: third.reviewID, decision: .dismissed))
     }
 
     @MainActor
@@ -668,9 +669,9 @@ enum AppCLIRexTests {
         let tools = try result(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let definitions = try require(tools["tools"] as? [[String: Any]])
         try expectEqual(definitions.compactMap { $0["name"] as? String }, [
-            "glance_request_review", "glance_show_preview", "glance_inbox_list",
+            "glance_request_review", "glance_show_preview", "glance_inbox_list", "glance_review_status",
         ])
-        for definition in definitions.prefix(2) {
+        for definition in definitions where ["glance_request_review", "glance_show_preview"].contains(definition["name"] as? String ?? "") {
             let schema = try require(definition["inputSchema"] as? [String: Any])
             let properties = try require(schema["properties"] as? [String: [String: Any]])
             try expectEqual(properties["base"]?["type"] as? String, "string")

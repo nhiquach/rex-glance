@@ -9,6 +9,7 @@ public final class AppCoordinator {
     private let hud: any HUDPresenting
     private let originJumper: any RexOriginJumperProtocol
     private let injector: any SteeringInjectorProtocol
+    private let journal: ReviewJournal
     private let defaults: UserDefaults
     private let anchor: @MainActor () -> CGRect?
     private let enrichNotes: @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote]
@@ -23,6 +24,9 @@ public final class AppCoordinator {
     private var activeReview: ActiveReview?
     private var activeInboxID: UUID?
     private var pendingReviews: [UUID: PendingReview] = [:]
+    private var restoredDrafts: [UUID: ParkedDraftSnapshot] = [:]
+    private var restoredSnapshots: [UUID: [String: Data]] = [:]
+    private var isShuttingDown = false
     private var inspectedImages: [String: (LoadedDocument, GlanceTarget)] = [:]
     private var noteImageKeys: [UUID: String] = [:]
     private var currentPresentation: Presentation?
@@ -51,8 +55,9 @@ public final class AppCoordinator {
     }
 
     private struct PendingReview {
-        let waiter: CheckedContinuation<IPCResponse, Never>
-        let timeout: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<IPCResponse, Never>] = [:]
+        let timeout: Task<Void, Never>?
+        let deadlineAt: Date?
     }
 
     public private(set) var inbox = ReviewInbox()
@@ -139,6 +144,7 @@ public final class AppCoordinator {
         injector: any SteeringInjectorProtocol,
         originJumper: any RexOriginJumperProtocol = RexOriginJumper(),
         defaults: UserDefaults = .standard,
+        journal: ReviewJournal = .inMemory(),
         anchor: @escaping @MainActor () -> CGRect? = WindowPositioner.anchorFrame,
         enrichNotes: @escaping @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote] = { notes, _, _ in notes }
     ) {
@@ -147,6 +153,7 @@ public final class AppCoordinator {
         self.injector = injector
         self.originJumper = originJumper
         self.defaults = defaults
+        self.journal = journal
         self.anchor = anchor
         self.enrichNotes = enrichNotes
 
@@ -181,6 +188,7 @@ public final class AppCoordinator {
         hud.onFirstSelectableReady = { [weak self] kind, label in
             self?.recordFirstSelectable(kind: kind, missingDiffLabel: label)
         }
+        restorePendingFromJournal()
     }
 
     private func recordSnapshot(key: String, pngData: Data) {
@@ -209,33 +217,9 @@ public final class AppCoordinator {
             open(target)
             return .init(ok: true, message: "HUD summoned", latencyMs: lastSummonLatencyMs)
         case .review:
-            guard let review = request.review, let target = review.targets.first, !review.actions.isEmpty else {
-                return .init(ok: false, message: "A review requires at least one target and one action.")
-            }
-            let seconds = review.timeoutSeconds ?? ReviewTiming.defaultSeconds
-            guard ReviewTiming.isValid(seconds) else {
-                return .init(ok: false, message: "A review timeout must be a positive duration in seconds.")
-            }
-            guard pendingReviews[review.reviewID] == nil, !completingReviews.contains(review.reviewID),
-                  !inbox.items.contains(where: { $0.id == review.reviewID }) else {
-                return .init(ok: false, message: "This review is already pending.")
-            }
-            if review.wait {
-                let deadlineAt = Date().addingTimeInterval(seconds)
-                let deadline = ContinuousClock.now + .seconds(seconds)
-                return await withCheckedContinuation { waiter in
-                    let timeout = Task { [weak self] in
-                        do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                        self?.expireReview(review.reviewID)
-                    }
-                    pendingReviews[review.reviewID] = PendingReview(waiter: waiter, timeout: timeout)
-                    enqueueReview(review, target: target, deadlineAt: deadlineAt)
-                }
-            }
-            enqueueReview(review, target: target)
-            return .init(ok: true, message: activeInboxID == review.reviewID ? "Review summoned" : "Review queued")
+            return await handleReview(request.review)
         case .reviewStatus:
-            return .init(ok: false, message: "Review status lookup not yet implemented.")
+            return await handleReviewStatus(request)
         case .inbox:
             return .init(ok: true, inboxItems: inbox.items)
         case .inboxNext:
@@ -255,6 +239,135 @@ public final class AppCoordinator {
             close()
             return .init(ok: true, message: "HUD closed", latencyMs: Self.elapsed(since: start))
         }
+    }
+
+    private func handleReview(_ request: ReviewRequest?) async -> IPCResponse {
+        guard var review = request, !review.targets.isEmpty, !review.actions.isEmpty else {
+            return .init(ok: false, message: "A review requires at least one target and one action.")
+        }
+        let seconds = review.timeoutSeconds ?? ReviewTiming.defaultSeconds
+        guard ReviewTiming.isValid(seconds) else {
+            return .init(ok: false, message: "A review timeout must be a positive duration in seconds.")
+        }
+        review.idempotencyKey = review.idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard review.idempotencyKey?.isEmpty != true else {
+            return .init(ok: false, message: "An idempotency key cannot be empty.")
+        }
+        guard !isShuttingDown else { return .init(ok: false, message: "Review coordinator is shutting down.") }
+        let deadlineAt = review.wait || review.timeoutSeconds != nil ? Date().addingTimeInterval(seconds) : nil
+        switch journal.enqueue(review, deadlineAt: deadlineAt) {
+        case let .conflict(id, key):
+            return .init(
+                ok: false, message: "Idempotency key '\(key)' was already used with a different review payload.",
+                reviewID: id, conflict: true
+            )
+        case .storageFailure:
+            return .init(ok: false, message: "Could not persist review.")
+        case let .existing(entry):
+            if entry.state != .pending && !completingReviews.contains(entry.reviewID) {
+                return Self.receiptResponse(entry)
+            }
+            if review.wait { return await waitForReview(entry) }
+            return Self.receiptResponse(entry, message: "Review already pending")
+        case let .created(entry):
+            scheduleReview(entry)
+            enqueueReview(entry)
+            if review.wait { return await waitForReview(entry) }
+            return Self.receiptResponse(
+                entry, message: activeInboxID == entry.reviewID ? "Review summoned" : "Review queued"
+            )
+        }
+    }
+
+    private func handleReviewStatus(_ request: IPCRequest) async -> IPCResponse {
+        let entry = request.reviewID.flatMap { journal.entry(for: $0) }
+            ?? request.idempotencyKey.flatMap { journal.entry(forIdempotencyKey: $0) }
+        guard let entry else { return .init(ok: false, message: "Review not found.") }
+        let inFlight = entry.state == .pending || completingReviews.contains(entry.reviewID)
+        guard inFlight, request.wait == true else { return Self.receiptResponse(entry) }
+        if let seconds = request.timeoutSeconds, !ReviewTiming.isValid(seconds) {
+            return .init(ok: false, message: "A review status timeout must be a positive duration in seconds.")
+        }
+        return await waitForReview(entry, pollTimeout: request.timeoutSeconds)
+    }
+
+    private static func receiptResponse(_ entry: ReviewJournalEntry, message: String? = nil) -> IPCResponse {
+        .init(
+            ok: true, message: message ?? entry.result?.decision.rawValue ?? entry.state.rawValue,
+            reviewID: entry.reviewID, reviewResult: entry.result, reviewReceipt: entry.receipt,
+            lastDelivery: entry.result?.deliveryOutcome
+        )
+    }
+
+    private func waitForReview(_ entry: ReviewJournalEntry, pollTimeout: Double? = nil) async -> IPCResponse {
+        let reviewID = entry.reviewID
+        let waiterID = UUID()
+        guard !isShuttingDown else { return shutdownResponse(reviewID) }
+        guard pendingReviews[reviewID] != nil else {
+            return Self.receiptResponse(journal.entry(for: reviewID) ?? entry)
+        }
+        var poll: Task<Void, Never>?
+        defer { poll?.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                if isShuttingDown {
+                    waiter.resume(returning: shutdownResponse(reviewID))
+                } else if Task.isCancelled || pendingReviews[reviewID] == nil {
+                    waiter.resume(returning: Self.receiptResponse(journal.entry(for: reviewID) ?? entry))
+                } else {
+                    pendingReviews[reviewID]?.waiters[waiterID] = waiter
+                    if let pollTimeout {
+                        poll = Task { [weak self] in
+                            do { try await Task.sleep(for: .seconds(pollTimeout)) } catch { return }
+                            self?.detachWaiter(waiterID, from: reviewID)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.detachWaiter(waiterID, from: reviewID) }
+        }
+    }
+
+    private func detachWaiter(_ waiterID: UUID, from reviewID: UUID) {
+        guard let waiter = pendingReviews[reviewID]?.waiters.removeValue(forKey: waiterID) else { return }
+        let response = journal.entry(for: reviewID).map { Self.receiptResponse($0) }
+            ?? IPCResponse(ok: false, message: "Review not found.")
+        waiter.resume(returning: response)
+    }
+
+    private func scheduleReview(_ entry: ReviewJournalEntry) {
+        let id = entry.reviewID
+        let timeout = entry.deadlineAt.map { deadlineAt in
+            let deadline = ContinuousClock.now + .seconds(max(0.01, deadlineAt.timeIntervalSinceNow))
+            return Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                self?.expireReview(id)
+            }
+        }
+        pendingReviews[id] = PendingReview(timeout: timeout, deadlineAt: entry.deadlineAt)
+    }
+
+    private func restorePendingFromJournal() {
+        for entry in journal.allEntries() where entry.state == .pending {
+            if let deadline = entry.deadlineAt, deadline <= Date() {
+                let result = ReviewResult(reviewID: entry.reviewID, decision: .timedOut)
+                _ = journal.recordCompletion(result, state: .expired, for: entry.reviewID)
+            }
+        }
+        journal.pruneOldCompleted()
+        for entry in journal.allEntries() {
+            guard entry.state == .pending || (entry.state == .expired && entry.receipt.hasParkedDraft) else { continue }
+            if let draft = entry.parkedDraft {
+                restoredDrafts[entry.reviewID] = draft
+                restoredSnapshots[entry.reviewID] = draft.snapshotArtifactPaths.compactMapValues {
+                    journal.loadSnapshotData(at: $0, for: entry.reviewID)
+                }
+            }
+            if entry.state == .pending { scheduleReview(entry) }
+            enqueueReview(entry, summon: false)
+        }
+        publishInbox()
     }
 
     public func open(_ target: GlanceTarget) {
@@ -294,14 +407,20 @@ public final class AppCoordinator {
         hud.updateDeliveryNotice(item.lastDelivery)
     }
 
-    private func enqueueReview(_ review: ReviewRequest, target: GlanceTarget, deadlineAt: Date? = nil) {
+    private func enqueueReview(_ entry: ReviewJournalEntry, summon shouldSummon: Bool = true) {
+        let review = entry.request
+        guard let target = review.targets.first else { return }
+        let expired = entry.state == .expired
         inbox.enqueue(InboxItem(
-            id: review.reviewID, kind: .reviewRequest, server: target.server, sessionID: target.sessionID,
-            blockID: target.blockID, label: Self.targetLabel(target), status: "waiting", question: review.question,
-            deadlineAt: deadlineAt, target: target, reviewRequest: review
+            id: entry.reviewID, kind: .reviewRequest, server: target.server, sessionID: target.sessionID,
+            blockID: target.blockID, label: Self.targetLabel(target), status: expired ? "expired" : "waiting",
+            question: review.question, createdAt: entry.createdAt, deadlineAt: entry.deadlineAt,
+            hasParkedDraft: entry.receipt.hasParkedDraft, isExpired: expired, target: target, reviewRequest: review
         ))
-        publishInbox()
-        if activeInboxID == nil || (activeReview == nil && !hud.isVisible) { openInboxItem(id: review.reviewID) }
+        if shouldSummon {
+            publishInbox()
+            if activeInboxID == nil || (activeReview == nil && !hud.isVisible) { openInboxItem(id: entry.reviewID) }
+        }
     }
 
     private func summon(_ message: String, inboxID: UUID? = nil) -> CGRect? {
@@ -335,13 +454,31 @@ public final class AppCoordinator {
     }
 
     public func shutdown() {
-        close()
-        for item in inbox.items where item.kind == .reviewRequest {
-            finishInboxItem(item.id, response: reviewResponse(item.id, decision: .dismissed))
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        if journal.directory != nil {
+            if let id = activeReview?.request.reviewID { persistDraft(for: id, images: inspectedImages) }
+            for (id, parked) in parkedReviews { persistDraft(for: id, images: parked.images) }
+            resetPresentation()
+            for id in Array(pendingReviews.keys) { resolveWaiters(id, response: shutdownResponse(id)) }
+            for item in inbox.items where item.kind == .reviewRequest {
+                hud.clearParkedState(for: item.id)
+            }
+            hud.dismiss()
+            return
         }
+        close()
         for id in Array(pendingReviews.keys) {
             finishInboxItem(id, response: reviewResponse(id, decision: .dismissed))
         }
+        for item in inbox.items where item.kind == .reviewRequest { finishInboxItem(item.id) }
+    }
+
+    private func shutdownResponse(_ id: UUID) -> IPCResponse {
+        .init(
+            ok: false, message: "Review coordinator is shutting down.", reviewID: id,
+            reviewReceipt: journal.entry(for: id)?.receipt
+        )
     }
 
     private func publishInbox() {
@@ -380,8 +517,8 @@ public final class AppCoordinator {
         guard activeReview?.request.reviewID == id else { return }
         // The real HUD reports parking synchronously. Older adapters only have dismiss().
         parkingReviewID = id
+        defer { parkingReviewID = nil }
         let parked = hud.parkActiveReview()
-        parkingReviewID = nil
         if activeReview?.request.reviewID == id { didParkReview(id) }
         if !parked && hud.isVisible { hud.dismiss() }
     }
@@ -393,47 +530,64 @@ public final class AppCoordinator {
         parkedReviews[id] = ParkedReview(
             review: review, presentation: currentPresentation, images: inspectedImages, noteKeys: noteImageKeys
         )
-        let hasDraft = hud.hasParkedDraft(for: id)
+        persistDraft(for: id, images: inspectedImages)
+        let hasDraft = hud.hasParkedDraft(for: id) || restoredDrafts[id]?.hasDraftOrNotes == true
         inbox.update(id: id) { $0.hasParkedDraft = hasDraft }
         resetPresentation()
     }
 
+    private func persistDraft(for id: UUID, images: [String: (LoadedDocument, GlanceTarget)]) {
+        guard var draft = hud.exportParkedDraft(for: id) else { return }
+        // The journal chooses paths for the snapshots exported by this session.
+        draft.snapshotArtifactPaths = [:]
+        let snapshots = images.compactMapValues { $0.0.binaryData }
+            .merging(hud.exportActiveSnapshots(for: id)) { _, exported in exported }
+        journal.saveParkedDraft(draft, snapshots: snapshots, for: id)
+    }
+
     private func dismissLoadingReview(_ id: UUID) {
         guard !completingReviews.contains(id) else { return }
+        let response = reviewResponse(id, decision: .dismissed)
+        guard response.ok else {
+            hud.showError(response.message ?? "Could not persist review dismissal.", anchorFrame: nil)
+            return
+        }
         if activeReview?.request.reviewID == id || activeInboxID == id {
             resetPresentation()
         }
-        finishInboxItem(id, response: reviewResponse(id, decision: .dismissed))
+        finishInboxItem(id, response: response)
         if !hud.isVisible { advanceInbox() }
     }
 
     private func finishInboxItem(_ id: UUID, response: IPCResponse? = nil) {
         inbox.remove(id: id)
         parkedReviews.removeValue(forKey: id)
+        restoredDrafts.removeValue(forKey: id)
+        restoredSnapshots.removeValue(forKey: id)
         hud.clearParkedState(for: id)
         publishInbox()
-        if let response { resolveWaiter(id, response: response) }
+        if let response { resolveWaiters(id, response: response) }
     }
 
-    private func resolveWaiter(_ id: UUID, response: IPCResponse) {
+    private func resolveWaiters(_ id: UUID, response: IPCResponse) {
         guard let pending = pendingReviews.removeValue(forKey: id) else { return }
-        pending.timeout.cancel()
-        pending.waiter.resume(returning: response)
+        pending.timeout?.cancel()
+        for waiter in pending.waiters.values { waiter.resume(returning: response) }
     }
 
     private func expireReview(_ id: UUID) {
-        guard pendingReviews[id] != nil, !completingReviews.contains(id) else { return }
+        guard pendingReviews[id]?.deadlineAt != nil, !completingReviews.contains(id) else { return }
         let wasActive = activeReview?.request.reviewID == id
         if wasActive { parkReview(id) }
         hud.markReviewExpired(id)
         let response = reviewResponse(id, decision: .timedOut)
-        if hud.hasParkedState(for: id) {
+        if hud.hasParkedState(for: id) || response.reviewReceipt?.hasParkedDraft == true {
             inbox.update(id: id) {
                 $0.isExpired = true
                 $0.status = "expired"
             }
             publishInbox()
-            resolveWaiter(id, response: response)
+            resolveWaiters(id, response: response)
         } else {
             finishInboxItem(id, response: response)
         }
@@ -471,8 +625,11 @@ public final class AppCoordinator {
             )
         } : []
         let parked = parkedReviews.removeValue(forKey: request.reviewID)
+        let savedIndex = restoredDrafts[request.reviewID]?.activeCandidateIndex ?? 0
+        let index = candidates.indices.contains(savedIndex) ? savedIndex : 0
         activeReview = parked?.review ?? ActiveReview(
-            request: request, candidates: candidates, target: first, index: candidates.isEmpty ? nil : 0
+            request: request, candidates: candidates, target: index == 0 ? first : request.targets[index],
+            index: candidates.isEmpty ? nil : index
         )
         if let parked {
             inspectedImages = parked.images
@@ -511,17 +668,25 @@ public final class AppCoordinator {
         _ reviewID: UUID, decision: ReviewDecision, notes: [SteeringNote] = [], outcome: DeliveryOutcome? = nil,
         failedCropCount: Int? = nil
     ) -> IPCResponse {
-        let outcome = outcome ?? pendingReviews[reviewID].map { _ in
-            DeliveryOutcome.rpcReturned(reviewID: reviewID, decision: decision)
+        let entry = journal.entry(for: reviewID)
+        if let entry, entry.state != .pending {
+            if entry.state == .expired, decision == .dismissed { journal.discardExpiredDraft(for: reviewID) }
+            return Self.receiptResponse(entry)
         }
-        if let outcome { lastDeliveryOutcome = outcome }
+        let outcome = outcome ?? (entry?.request.wait == true
+            ? DeliveryOutcome.rpcReturned(reviewID: reviewID, decision: decision) : nil)
         let result = ReviewResult(
             reviewID: reviewID, decision: decision, notes: notes,
             formattedNotes: notes.isEmpty ? "" : SteeringFormatter.format(notes),
             deliveryOutcome: supportsReviewLifecycle || failedCropCount != nil ? outcome : nil,
             failedCropCount: failedCropCount
         )
-        return IPCResponse(ok: true, message: decision.rawValue, reviewResult: result, lastDelivery: outcome)
+        guard let saved = journal.recordCompletion(result, for: reviewID) else {
+            return .init(ok: false, message: "Could not persist review decision.", reviewID: reviewID, reviewReceipt: entry?.receipt)
+        }
+        if let outcome { lastDeliveryOutcome = outcome }
+        journal.pruneOldCompleted()
+        return Self.receiptResponse(saved)
     }
 
     private func configuredTarget(_ target: GlanceTarget) -> GlanceTarget {
@@ -550,6 +715,14 @@ public final class AppCoordinator {
                 var document = try await source.fetch(target: fetchTarget)
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
                 self.fetchTask = nil
+                if candidates.isEmpty, let review = self.activeReview, review.candidates.isEmpty,
+                   let index = self.restoredDrafts[review.request.reviewID]?.activeCandidateIndex,
+                   document.candidates.indices.contains(index),
+                   document.candidates[index].resolvedPath != document.resolvedPath {
+                    let next = Self.target(for: document.candidates[index], from: target)
+                    self.fetch(next, frame: frame, candidates: document.candidates)
+                    return
+                }
                 // An explicit-path fetch may not include the terminal's original candidates.
                 if !candidates.isEmpty { document.candidates = candidates }
                 if let reviewIndex, var review = self.activeReview {
@@ -565,7 +738,7 @@ public final class AppCoordinator {
                 self.fetchTask = nil
                 if let transportError = error as? TransportError, case .noBranchChanges = transportError {
                     if let id = self.activeReview?.request.reviewID {
-                        if self.currentPresentation != nil || self.hud.hasParkedState(for: id) {
+                        if self.currentPresentation != nil || self.hud.hasParkedState(for: id) || self.restoredDrafts[id]?.hasDraftOrNotes == true {
                             self.hud.showError(error.localizedDescription, anchorFrame: frame)
                             return
                         }
@@ -587,12 +760,15 @@ public final class AppCoordinator {
                         self.hud.updateDeliveryNotice(recoveryItem.lastDelivery)
                         return
                     }
-                    if self.currentPresentation != nil || self.hud.hasParkedState(for: id) {
+                    if self.currentPresentation != nil || self.hud.hasParkedState(for: id) || self.restoredDrafts[id]?.hasDraftOrNotes == true {
                         self.hud.showError(error.localizedDescription, anchorFrame: frame)
                         return
                     }
                     self.resetPresentation()
-                    self.finishInboxItem(id, response: IPCResponse(ok: false, message: error.localizedDescription))
+                    var response = self.reviewResponse(id, decision: .dismissed)
+                    response.ok = false
+                    response.message = error.localizedDescription
+                    self.finishInboxItem(id, response: response)
                     self.hud.dismiss()
                     if !self.inbox.items.isEmpty {
                         self.advanceInbox()
@@ -651,10 +827,7 @@ public final class AppCoordinator {
                     self.fetch(review.request.targets[index], frame: frame, reviewIndex: index)
                     return
                 }
-                var next = inspectedTarget
-                next.path = candidate.resolvedPath
-                next.line = candidate.line
-                next.column = candidate.column
+                let next = Self.target(for: candidate, from: inspectedTarget)
                 self.fetch(next, frame: frame, candidates: document.candidates)
             }
         }
@@ -672,6 +845,14 @@ public final class AppCoordinator {
                 originLabel: supportsReviewLifecycle ? Self.originLabel(originTarget) : nil,
                 canJumpToOrigin: supportsReviewLifecycle && originTarget.blockID != nil
             )
+            let restored = restoredDrafts.removeValue(forKey: request.reviewID)
+            let snapshots = restoredSnapshots.removeValue(forKey: request.reviewID)
+            if let restored {
+                for (noteID, key) in restored.noteCandidateKeys {
+                    noteImageKeys[noteID] = key
+                }
+                hud.restoreParkedDraft(restored, snapshots: snapshots ?? [:], for: request.reviewID)
+            }
             hud.presentReview(
                 document: document, review: context, anchorFrame: frame, onSelectCandidate: selectCandidate,
                 onCompleteReview: { [weak self] decision, notes in
@@ -688,6 +869,10 @@ public final class AppCoordinator {
                     }
                 }
             )
+            if restored != nil, item?.isExpired == true { hud.markReviewExpired(request.reviewID) }
+            if let snapshots {
+                restoreInspectedImages(snapshots, request: request, presentation: presentation)
+            }
             hud.updateDeliveryNotice(item?.lastDelivery)
             if item?.hasParkedDraft == true {
                 inbox.update(id: request.reviewID) { $0.hasParkedDraft = false }
@@ -733,6 +918,45 @@ public final class AppCoordinator {
                 recordFirstSelectable(kind: showsDiff ? "hunk" : "line_file_only", missingDiffLabel: label)
             case .binaryTooLarge, .binaryUnsupported: break
             }
+        }
+    }
+
+    private static func target(for candidate: ExtractedCandidate, from target: GlanceTarget) -> GlanceTarget {
+        var target = target
+        target.path = candidate.resolvedPath
+        target.line = candidate.line
+        target.column = candidate.column
+        return target
+    }
+
+    private func restoreInspectedImages(
+        _ snapshots: [String: Data], request: ReviewRequest, presentation: Presentation
+    ) {
+        for (key, data) in snapshots {
+            if key == presentation.key || key == presentation.document.resolvedPath {
+                var document = presentation.document
+                document.binaryData = data
+                inspectedImages[key] = (document, presentation.target)
+                continue
+            }
+            let parts = key.split(separator: ":", maxSplits: 2)
+            let indexed = parts.count == 3 && parts[0] == "candidate"
+            let index = indexed ? Int(parts[1]) ?? 0 : 0
+            let path = indexed ? String(parts[2]) : key
+            guard request.targets.indices.contains(index) else { continue }
+            var target = request.targets[index]
+            target.path = path
+            let kind: ContentKind
+            if GlanceURLParser.hasWebScheme(path), let url = URL(string: path) {
+                kind = .webURL(url)
+            } else {
+                kind = .image(mimeType: "image/png")
+            }
+            let document = LoadedDocument(
+                target: target, displayPath: path, resolvedPath: path, kind: kind,
+                binaryData: data, transportUsed: presentation.document.transportUsed
+            )
+            inspectedImages[key] = (document, target)
         }
     }
 
@@ -830,12 +1054,49 @@ public final class AppCoordinator {
         fallbackPresentation: Presentation, originSession: UUID, frame: CGRect?
     ) {
         let id = request.reviewID
-        guard completingReviews.insert(id).inserted else { return }
+        guard !isShuttingDown, decision != .dismissed || parkingReviewID != id else { return }
         let item = inbox.items.first { $0.id == id }
-        let waiting = pendingReviews[id] != nil
-        pendingReviews[id]?.timeout.cancel()
-        let parked = parkedReviews.removeValue(forKey: id)
+        let canDismissRecovery = decision == .dismissed &&
+            (item?.isExpired == true || item?.lastDelivery?.isRecoverableFailure == true)
+        guard pendingReviews[id] != nil || canDismissRecovery, completingReviews.insert(id).inserted else { return }
         let isStillActive = session == originSession || activeReview?.request.reviewID == id
+        if decision == .dismissed, notes.isEmpty {
+            let response = reviewResponse(id, decision: decision)
+            guard response.ok || canDismissRecovery else {
+                completingReviews.remove(id)
+                hud.showError(response.message ?? "Could not persist review dismissal.", anchorFrame: frame)
+                return
+            }
+            pendingReviews[id]?.timeout?.cancel()
+            parkedReviews.removeValue(forKey: id)
+            if isStillActive { resetPresentation() }
+            finishInboxItem(id, response: response)
+            completingReviews.remove(id)
+            if isStillActive {
+                hud.dismiss()
+                advanceInbox()
+            }
+            return
+        }
+        // Write-ahead commit: durably persist the accepted decision BEFORE removing inbox/UI or awaiting enrichment.
+        // If journal storage is temporarily unavailable, keep the inbox item, timer, waiters, and notes recoverable!
+        let initialResponse = reviewResponse(id, decision: decision, notes: notes)
+        guard initialResponse.ok else {
+            completingReviews.remove(id)
+            let recovered = ParkedDraftSnapshot(
+                notes: notes, activeCandidateIndex: activeReview?.index,
+                noteCandidateKeys: isStillActive ? noteImageKeys : (parkedReviews[id]?.noteKeys ?? [:])
+            )
+            if recovered.hasDraftOrNotes {
+                restoredDrafts[id] = recovered
+                inbox.update(id: id) { $0.hasParkedDraft = true }
+                publishInbox()
+            }
+            hud.showError(initialResponse.message ?? "Could not persist review decision.", anchorFrame: frame)
+            return
+        }
+        pendingReviews[id]?.timeout?.cancel()
+        let parked = parkedReviews.removeValue(forKey: id)
         let presentation = (isStillActive ? currentPresentation : parked?.presentation) ?? fallbackPresentation
         let images = isStillActive ? inspectedImages : (parked?.images ?? [:])
         let noteKeys = isStillActive ? noteImageKeys : (parked?.noteKeys ?? [:])
@@ -855,29 +1116,46 @@ public final class AppCoordinator {
                 presentationKey: presentation.key, images: images, noteKeys: noteKeys
             )
             var recoverableID: UUID?
-            if waiting, self.pendingReviews[id] != nil {
-                let failures = enriched.filter { $0.cropStatus == .uploadFailed }
-                let outcome: DeliveryOutcome
-                if let failure = failures.first {
-                    let key = noteKeys[failure.id] ?? failure.path
-                    let server = images[key]?.1.server ?? presentation.target.server ?? "Rex"
-                    outcome = .cropUploadFailed(
-                        server: server, failedCount: failures.count, detail: failure.cropError ?? "Upload failed"
-                    )
-                } else {
-                    outcome = .rpcReturned(reviewID: id, decision: decision)
-                }
-                self.resolveWaiter(id, response: self.reviewResponse(
-                    id, decision: decision, notes: enriched, outcome: outcome,
-                    failedCropCount: failures.isEmpty ? nil : failures.count
-                ))
-            } else if !request.wait, item?.isExpired != true, decision == .changesRequested, !enriched.isEmpty {
+            let failures = enriched.filter { $0.cropStatus == .uploadFailed }
+            var outcome: DeliveryOutcome?
+            if let failure = failures.first {
+                let key = noteKeys[failure.id] ?? failure.path
+                outcome = .cropUploadFailed(
+                    server: images[key]?.1.server ?? presentation.target.server ?? "Rex",
+                    failedCount: failures.count, detail: failure.cropError ?? "Upload failed"
+                )
+            }
+            if !request.wait, item?.isExpired != true, !self.isShuttingDown,
+               decision == .changesRequested, !enriched.isEmpty {
                 let target = Self.reviewOriginTarget(request: request, item: item, fallback: presentation.target)
-                recoverableID = await self.inject(
+                let delivery = await self.inject(
                     enriched, target: target, inboxItem: item, images: images, noteKeys: noteKeys,
                     autoEnter: self.autoEnter, frame: frame, session: closedSession
                 )
+                recoverableID = delivery.recoverableID
+                outcome = delivery.outcome
             }
+            let finalOutcome = outcome ?? (request.wait ? DeliveryOutcome.rpcReturned(reviewID: id, decision: decision) : nil)
+            let finalResult = ReviewResult(
+                reviewID: id, decision: decision, notes: enriched,
+                formattedNotes: enriched.isEmpty ? "" : SteeringFormatter.format(enriched),
+                deliveryOutcome: self.supportsReviewLifecycle || !failures.isEmpty ? finalOutcome : nil,
+                failedCropCount: failures.isEmpty ? nil : failures.count
+            )
+            let updatedEntry = self.journal.updateCompletion(finalResult, for: id)
+            if let finalOutcome { self.lastDeliveryOutcome = finalOutcome }
+            let response: IPCResponse
+            if let updatedEntry {
+                response = Self.receiptResponse(updatedEntry)
+            } else {
+                response = IPCResponse(
+                    ok: true, message: decision.rawValue, reviewID: id, reviewResult: finalResult,
+                    reviewReceipt: self.journal.entry(for: id)?.receipt, lastDelivery: finalOutcome
+                )
+            }
+            self.resolveWaiters(id, response: response)
+            self.restoredDrafts.removeValue(forKey: id)
+            self.restoredSnapshots.removeValue(forKey: id)
             self.completingReviews.remove(id)
             guard let closedSession, self.session == closedSession else { return }
             if let recoverableID { self.openInboxItem(id: recoverableID) } else { self.advanceInbox() }
@@ -903,12 +1181,12 @@ public final class AppCoordinator {
                 notes, document: presentation.document, target: presentation.target,
                 presentationKey: presentation.key, images: images, noteKeys: noteKeys
             )
-            let recoverableID = await self.inject(
+            let delivery = await self.inject(
                 enriched, target: presentation.target, inboxItem: item, images: images, noteKeys: noteKeys,
                 autoEnter: shouldAutoEnter, frame: frame, session: closedSession
             )
             guard let closedSession, self.session == closedSession else { return }
-            if let recoverableID {
+            if let recoverableID = delivery.recoverableID {
                 self.openInboxItem(id: recoverableID)
             } else if inboxID != nil {
                 self.advanceInbox()
@@ -942,7 +1220,7 @@ public final class AppCoordinator {
         _ notes: [SteeringNote], target: GlanceTarget, inboxItem: InboxItem?,
         images: [String: (LoadedDocument, GlanceTarget)], noteKeys: [UUID: String],
         autoEnter: Bool, frame: CGRect?, session: UUID?
-    ) async -> UUID? {
+    ) async -> (recoverableID: UUID?, outcome: DeliveryOutcome) {
         let failedCrops = notes.filter { $0.cropStatus == .uploadFailed }
         let cropFailureOutcome: DeliveryOutcome? = failedCrops.first.map { failure in
             let key = noteKeys[failure.id] ?? failure.path
@@ -963,14 +1241,15 @@ public final class AppCoordinator {
                     )
                     let id = inbox.recordDelivery(for: item, outcome: cropFailureOutcome)
                     publishInbox()
-                    return id
+                    return (id, cropFailureOutcome)
                 }
-                lastDeliveryOutcome = .rexBlockSent(
+                let outcome = DeliveryOutcome.rexBlockSent(
                     server: result.targetServer ?? target.server, sessionID: result.targetSessionID ?? target.sessionID,
                     blockID: result.targetBlockID ?? target.blockID ?? "Focused pane", bytesSent: result.bytesSent
                 )
+                lastDeliveryOutcome = outcome
                 if let inboxItem { finishInboxItem(inboxItem.id) }
-                return nil
+                return (nil, outcome)
             case .clipboard:
                 var reason = result.fallbackReason ?? "No Rex block delivery"
                 if let cropFailureOutcome {
@@ -984,7 +1263,7 @@ public final class AppCoordinator {
                 )
                 let id = inbox.recordDelivery(for: item, outcome: outcome)
                 publishInbox()
-                return id
+                return (id, outcome)
             }
         } catch {
             var reason = "Delivery and clipboard failed: \(error.localizedDescription)"
@@ -1005,7 +1284,7 @@ public final class AppCoordinator {
                 hud.showError(error.localizedDescription, anchorFrame: frame)
                 hud.updateDeliveryNotice(outcome)
             }
-            return id
+            return (id, outcome)
         }
     }
 

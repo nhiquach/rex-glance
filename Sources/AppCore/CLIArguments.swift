@@ -8,6 +8,7 @@ public enum CLIArguments: Equatable {
     case mcp
     case url(GlanceTarget)
     case review(ReviewRequest, json: Bool, launch: Bool)
+    case reviewStatus(reviewID: UUID?, idempotencyKey: String?, wait: Bool, timeoutSeconds: Double?, json: Bool, launch: Bool)
     case request(IPCCommand, target: GlanceTarget?, json: Bool, launch: Bool)
 
     public struct UsageError: LocalizedError {
@@ -20,6 +21,7 @@ public enum CLIArguments: Equatable {
       glance open [PATH[:LINE[:COL]]] [target options] [--json] [--no-launch]
       glance url  [PATH[:LINE[:COL]]] [target options]
       glance review [PATH[:LINE[:COL]]...] [target options] [review options]
+      glance review status <ID|--idempotency-key KEY> [--wait] [--timeout SECONDS] [--json] [--no-launch]
       glance inbox [next] [--json]
       glance skill [show|setup|remove]
       glance mcp
@@ -42,6 +44,7 @@ public enum CLIArguments: Equatable {
 
     Review options:
       --question TEXT  --actions approve,request-changes
+      --idempotency-key KEY  Reuse a review when retrying the same request
       --wait  --timeout SECONDS (default 300 with --wait)
       --json  --no-launch
 
@@ -55,6 +58,9 @@ public enum CLIArguments: Equatable {
     ) throws -> CLIArguments {
         guard let command = arguments.first, !["--help", "-h", "help"].contains(command) else { return .help }
         var options = ArraySlice(arguments.dropFirst())
+        if command == "review", options.first == "status" {
+            return try parseReviewStatus(options.dropFirst())
+        }
         if command == "skill" || command == "mcp" {
             if options == ["--help"] || options == ["-h"] { return .help }
             if command == "skill", options.count <= 1,
@@ -107,6 +113,9 @@ public enum CLIArguments: Equatable {
                 case "--wait" where isReview:
                     review.wait = true
                     continue
+                case "--idempotency-key" where isReview:
+                    review.idempotencyKey = try parseIdempotencyKey(from: &options)
+                    continue
                 case "--callout" where command == "open" || isReview:
                     callouts.append(try parseCallout(optionValue(option, from: &options)))
                     continue
@@ -136,10 +145,7 @@ public enum CLIArguments: Equatable {
                         }
                         review.actions = actions.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
                     default:
-                        guard let seconds = Double(value), ReviewTiming.isValid(seconds) else {
-                            throw UsageError(message: "--timeout requires a positive duration in seconds.")
-                        }
-                        review.timeoutSeconds = seconds
+                        review.timeoutSeconds = try parseTimeout(value)
                     }
                     continue
                 case "--server", "--block", "--session", "--pwd", "--line", "--col", "--mode", "--base":
@@ -212,6 +218,56 @@ public enum CLIArguments: Equatable {
         }
         guard let ipcCommand else { return .help }
         return .request(ipcCommand, target: nil, json: json || ipcCommand == .status, launch: ipcCommand == .inboxNext)
+    }
+
+    private static func parseReviewStatus(_ arguments: ArraySlice<String>) throws -> CLIArguments {
+        var options = arguments
+        var reviewID: UUID?
+        var idempotencyKey: String?
+        var wait = false
+        var timeoutSeconds: Double?
+        var json = false
+        var launch = true
+        let identifierError = UsageError(message: "Provide exactly one review ID or --idempotency-key KEY.")
+        while let option = options.popFirst() {
+            switch option {
+            case "-h", "--help": return .help
+            case "--wait": wait = true
+            case "--json": json = true
+            case "--no-launch": launch = false
+            case "--timeout":
+                timeoutSeconds = try parseTimeout(optionValue(option, from: &options))
+            case "--idempotency-key":
+                guard idempotencyKey == nil else { throw identifierError }
+                idempotencyKey = try parseIdempotencyKey(from: &options)
+            default:
+                guard !option.hasPrefix("-") else { throw UsageError(message: "Unexpected argument '\(option)'.") }
+                guard let id = UUID(uuidString: option) else {
+                    throw UsageError(message: "Invalid review ID '\(option)'. Expected a UUID.")
+                }
+                guard reviewID == nil else { throw identifierError }
+                reviewID = id
+            }
+        }
+        guard (reviewID == nil) != (idempotencyKey == nil) else { throw identifierError }
+        return .reviewStatus(
+            reviewID: reviewID, idempotencyKey: idempotencyKey, wait: wait,
+            timeoutSeconds: timeoutSeconds, json: json, launch: launch
+        )
+    }
+
+    private static func parseIdempotencyKey(from options: inout ArraySlice<String>) throws -> String {
+        let key = try optionValue("--idempotency-key", from: &options)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw UsageError(message: "Missing value for --idempotency-key.") }
+        return key
+    }
+
+    private static func parseTimeout(_ value: String) throws -> Double {
+        guard let seconds = Double(value), ReviewTiming.isValid(seconds) else {
+            throw UsageError(message: "--timeout requires a positive duration in seconds.")
+        }
+        return seconds
     }
 
     static func withEnvironmentDefaults(_ input: GlanceTarget, environment: [String: String]) -> GlanceTarget {

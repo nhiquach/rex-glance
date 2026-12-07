@@ -130,14 +130,107 @@ public final class UnixSocketServer: Sendable {
         do {
             try SocketIO.configure(fd)
             let request = try SocketIO.read(IPCRequest.self, from: fd, deadline: DispatchTime.now() + 5)
-            Task {
+            let connection = ClientConnection(fd: fd)
+            let work = Task {
                 let response = await handler(request)
-                DispatchQueue.global(qos: .userInitiated).async {
-                    respond(response, on: fd)
-                }
+                connection.finish(response: response)
             }
+            connection.watchDisconnect(canceling: work)
         } catch {
             respond(IPCResponse(ok: false, message: error.localizedDescription), on: fd)
+        }
+    }
+
+    private final class ClientConnection: Sendable {
+        private struct State {
+            var closed = false
+            var closeOnCancel = false
+            var monitor: DispatchSourceRead?
+        }
+
+        private let fd: Int32
+        private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+
+        func watchDisconnect(canceling task: Task<Void, Never>) {
+            let monitorQueue = DispatchQueue.global(qos: .utility)
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: monitorQueue)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                let alreadyClosed = self.state.withLock { $0.closed }
+                guard !alreadyClosed else { return }
+                var probe: UInt8 = 0
+                let count = Darwin.recv(self.fd, &probe, 1, MSG_PEEK)
+                if count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    task.cancel()
+                    self.closeWithoutResponse()
+                }
+            }
+            source.setCancelHandler { [fd, state] in
+                let shouldClose = state.withLock { state -> Bool in
+                    let flag = state.closeOnCancel
+                    state.closeOnCancel = false
+                    return flag
+                }
+                if shouldClose { Darwin.close(fd) }
+            }
+            let installed = state.withLock { state -> Bool in
+                guard !state.closed else { return false }
+                state.monitor = source
+                return true
+            }
+            if installed {
+                source.activate()
+            } else {
+                source.cancel()
+            }
+        }
+
+        func finish(response: IPCResponse) {
+            let monitor: DispatchSourceRead? = state.withLock { state in
+                guard !state.closed else { return nil }
+                state.closed = true
+                state.closeOnCancel = false
+                let active = state.monitor
+                state.monitor = nil
+                return active
+            }
+            let wasOpen = monitor != nil || state.withLock { state in
+                if !state.closed {
+                    state.closed = true
+                    return true
+                }
+                return false
+            }
+            if let monitor {
+                monitor.setCancelHandler { [fd] in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        UnixSocketServer.respond(response, on: fd)
+                    }
+                }
+                monitor.cancel()
+            } else if wasOpen {
+                DispatchQueue.global(qos: .userInitiated).async { [fd] in
+                    UnixSocketServer.respond(response, on: fd)
+                }
+            }
+        }
+
+        private func closeWithoutResponse() {
+            let monitor: DispatchSourceRead? = state.withLock { state in
+                guard !state.closed else { return nil }
+                state.closed = true
+                state.closeOnCancel = true
+                let active = state.monitor
+                state.monitor = nil
+                return active
+            }
+            if let monitor {
+                monitor.cancel()
+            }
         }
     }
 

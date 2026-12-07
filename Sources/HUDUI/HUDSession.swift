@@ -90,6 +90,70 @@ struct QuickSwitcherItem: Identifiable, Equatable {
     }
 }
 
+// A review session can restore complete notes, including their IDs and attachment metadata.
+struct HUDSteeringQueue {
+    typealias Draft = SteeringQueue.Draft
+
+    private(set) var notes: [SteeringNote] = []
+    private(set) var draft: Draft?
+    var autoEnter = false
+
+    var draftText: String {
+        get { draft?.text ?? "" }
+        set { draft?.text = newValue }
+    }
+
+    mutating func restore(_ snapshot: ParkedDraftSnapshot) {
+        notes = snapshot.notes
+        draft = nil
+        if let path = snapshot.draftPath, let anchor = snapshot.draftAnchor {
+            draft = Draft(
+                id: snapshot.draftID ?? UUID(), path: path, anchor: anchor,
+                text: snapshot.draftText, element: snapshot.draftElement
+            )
+        }
+    }
+
+    mutating func begin(path: String, anchor: SteeringAnchor, element: DOMElementInfo? = nil) {
+        draft = Draft(id: UUID(), path: path, anchor: anchor, text: "", element: element)
+    }
+
+    mutating func edit(_ id: UUID) {
+        guard let note = notes.first(where: { $0.id == id }) else { return }
+        draft = Draft(id: id, path: note.path, anchor: note.anchor, text: note.note, element: note.element)
+    }
+
+    @discardableResult
+    mutating func commit() -> Bool {
+        guard let draft else { return false }
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let note = SteeringNote(id: draft.id, path: draft.path, anchor: draft.anchor, note: text, element: draft.element)
+        if let index = notes.firstIndex(where: { $0.id == draft.id }) {
+            notes[index] = note
+        } else {
+            notes.append(note)
+        }
+        self.draft = nil
+        return true
+    }
+
+    mutating func cancel() { draft = nil }
+
+    mutating func delete(_ id: UUID) {
+        notes.removeAll { $0.id == id }
+        if draft?.id == id { cancel() }
+    }
+
+    mutating func flush() -> [SteeringNote] {
+        commit()
+        cancel()
+        let submitted = notes
+        notes = []
+        return submitted
+    }
+}
+
 @MainActor
 @Observable
 final class HUDSession {
@@ -103,7 +167,7 @@ final class HUDSession {
     var phase: Phase = .loading("Loading preview…")
     var candidates: [ExtractedCandidate] = []
     var candidateIndex = 0
-    var queue = SteeringQueue()
+    var queue = HUDSteeringQueue()
     var review: ReviewContext?
     var navigation: CodeNavigation?
     var code: [NSAttributedString] = []
@@ -212,6 +276,8 @@ final class HUDSession {
     @ObservationIgnored var close: (() -> Void)?
     @ObservationIgnored weak var webBrowser: WebBrowser?
     private var webSnapshots: [String: WebSnapshot] = [:]
+    private var restoredCursorLine: Int?
+    private var needsRestoredNoteRows = false
     private var noteCandidateKeys: [UUID: String] = [:]
     private var displacedAnchorText: [UUID: [String]] = [:]
 
@@ -236,6 +302,79 @@ final class HUDSession {
         get { activeCandidateKey.flatMap { webSnapshots[$0] } }
         set {
             if let key = activeCandidateKey { webSnapshots[key] = newValue }
+        }
+    }
+
+    func exportParkedDraft() -> ParkedDraftSnapshot {
+        ParkedDraftSnapshot(
+            notes: queue.notes, draftID: queue.draft?.id, draftPath: queue.draft?.path,
+            draftAnchor: queue.draft?.anchor, draftText: queue.draftText, draftElement: queue.draft?.element,
+            activeCandidateIndex: candidateIndex,
+            cursorLine: restoredCursorLine ?? navigation?.rows.first { $0.id == navigation?.cursor }?.lineNumber,
+            noteCandidateKeys: noteCandidateKeys
+        )
+    }
+
+    func exportActiveSnapshots() -> [String: Data] {
+        webSnapshots.mapValues(\.pngData)
+    }
+
+    func restoreParkedDraft(_ snapshot: ParkedDraftSnapshot, snapshots: [String: Data] = [:]) {
+        queue.restore(snapshot)
+        if let index = snapshot.activeCandidateIndex, candidates.indices.contains(index) {
+            candidateIndex = index
+        }
+        for (key, data) in snapshots {
+            let parts = key.split(separator: ":", maxSplits: 2)
+            let page = parts.count == 3 && parts[0] == "candidate" ? String(parts[2]) : key
+            guard let url = URL(string: page), GlanceURLParser.hasWebScheme(page) else { continue }
+            webSnapshots[key] = WebSnapshot(pngData: data, url: url, viewport: .auto, domIndex: nil)
+        }
+        for (noteID, key) in snapshot.noteCandidateKeys {
+            noteCandidateKeys[noteID] = key
+            onBindNote?(noteID, key)
+        }
+        // Web previews can redirect between capture and annotation.
+        if let key = activeCandidateKey {
+            if let draft = queue.draft, noteCandidateKeys[draft.id] == nil {
+                noteCandidateKeys[draft.id] = key
+                onBindNote?(draft.id, key)
+            }
+            for note in queue.notes where noteCandidateKeys[note.id] == nil {
+                if note.path == document?.resolvedPath || note.path == webSnapshot?.url.absoluteString {
+                    noteCandidateKeys[note.id] = key
+                    onBindNote?(note.id, key)
+                }
+            }
+        }
+        if let draft = queue.draft {
+            if case let .jsonPath(path) = draft.anchor { jsonSelection = path }
+            if case .imagePin = draft.anchor { imageSelection = draft.anchor }
+            if case .imageBox = draft.anchor { imageSelection = draft.anchor }
+        }
+        if webSnapshot != nil { webAnnotating = true }
+        restoredCursorLine = snapshot.cursorLine
+        needsRestoredNoteRows = canReloadDocument
+        if var navigation {
+            applyRestoredNavigation(&navigation)
+            self.navigation = navigation
+            scrollRequest += 1
+        }
+    }
+
+    private func applyRestoredNavigation(_ navigation: inout CodeNavigation) {
+        if needsRestoredNoteRows {
+            rebindReloadedNotes(in: &navigation, previous: nil)
+            needsRestoredNoteRows = false
+        }
+        if let line = restoredCursorLine {
+            expandFold(containing: line, in: &navigation)
+            if let row = navigation.rows.first(where: { $0.line?.newLineNumber == line })
+                ?? navigation.rows.first(where: { $0.line?.oldLineNumber == line }) {
+                navigation.select(row.id, extending: false)
+                showsPreview = false
+            }
+            restoredCursorLine = nil
         }
     }
 
@@ -382,6 +521,7 @@ final class HUDSession {
                         navigation.select(row.id, extending: false)
                     }
                 }
+                self.applyRestoredNavigation(&navigation)
                 self.navigation = navigation
                 if self.isSearching { self.refreshSearch() }
                 self.scrollRequest += 1
@@ -885,7 +1025,7 @@ final class HUDSession {
     func dismissReview() {
         guard let completion = onCompleteReview else { return }
         onCompleteReview = nil
-        queue = SteeringQueue()
+        queue = HUDSteeringQueue()
         completion(.dismissed, [])
         close?()
     }

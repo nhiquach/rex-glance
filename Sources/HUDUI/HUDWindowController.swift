@@ -90,6 +90,7 @@ public final class HUDWindowController: HUDPresenting {
     private var effectView: NSVisualEffectView?
     private var anchor: CGRect?
     private var parkedSessions: [UUID: HUDSession] = [:]
+    private var draftsToRestore: [UUID: (draft: ParkedDraftSnapshot, snapshots: [String: Data])] = [:]
     private var inboxItems: [InboxItem] = []
     private var activeInboxID: UUID?
     private var managesReviewLifecycle = false
@@ -185,6 +186,9 @@ public final class HUDWindowController: HUDPresenting {
         session.onCompleteReview = onCompleteReview
         let restoring = session.document == document
         if !restoring { session.present(document) }
+        if let pending = draftsToRestore.removeValue(forKey: review.reviewID) {
+            session.restoreParkedDraft(pending.draft, snapshots: pending.snapshots)
+        }
         showPanel(over: anchorFrame)
         if restoring { reportRestoredSelection(in: session, document: document) }
     }
@@ -219,14 +223,38 @@ public final class HUDWindowController: HUDPresenting {
         parkedSessions[reviewID] != nil
     }
 
+    private func session(for reviewID: UUID) -> HUDSession? {
+        if let session = content.session, session.review?.reviewID == reviewID { return session }
+        return parkedSessions[reviewID]
+    }
+
     public func hasParkedDraft(for reviewID: UUID) -> Bool {
-        let session = parkedSessions[reviewID] ?? (content.session?.review?.reviewID == reviewID ? content.session : nil)
-        guard let session else { return false }
-        return session.queue.draft != nil || !session.queue.draftText.isEmpty || !session.queue.notes.isEmpty
+        exportParkedDraft(for: reviewID)?.hasDraftOrNotes == true
+    }
+
+    public func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot? {
+        session(for: reviewID)?.exportParkedDraft()
+    }
+
+    public func exportActiveSnapshots(for reviewID: UUID) -> [String: Data] {
+        session(for: reviewID)?.exportActiveSnapshots() ?? [:]
+    }
+
+    public func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID) {
+        restoreParkedDraft(draft, snapshots: [:], for: reviewID)
+    }
+
+    public func restoreParkedDraft(_ draft: ParkedDraftSnapshot, snapshots: [String: Data], for reviewID: UUID) {
+        if let session = session(for: reviewID) {
+            session.restoreParkedDraft(draft, snapshots: snapshots)
+        } else {
+            draftsToRestore[reviewID] = (draft, snapshots)
+        }
     }
 
     public func clearParkedState(for reviewID: UUID) {
         parkedSessions.removeValue(forKey: reviewID)
+        draftsToRestore.removeValue(forKey: reviewID)
         if content.session?.review?.reviewID == reviewID {
             content.session?.onCompleteReview = nil
             hidePanel()

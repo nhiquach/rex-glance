@@ -23,6 +23,12 @@ public enum GlanceCLI {
                 print(GlanceURLParser.encode(target).absoluteString)
             case let .review(review, json, launch):
                 return try execute(IPCRequest(command: .review, review: review), json: json, launch: launch)
+            case let .reviewStatus(reviewID, idempotencyKey, wait, timeoutSeconds, json, launch):
+                let request = IPCRequest(
+                    command: .reviewStatus, reviewID: reviewID, idempotencyKey: idempotencyKey,
+                    wait: wait, timeoutSeconds: timeoutSeconds
+                )
+                return try execute(request, json: json, launch: launch)
             case let .request(command, target, json, launch):
                 return try execute(IPCRequest(command: command, target: target), json: json, launch: launch)
             }
@@ -40,32 +46,32 @@ public enum GlanceCLI {
         var request = request
         request.sentAtEpochMs = Date().timeIntervalSince1970 * 1_000
         let (response, roundTripMs) = try send(request, launch: launch)
-        if request.command == .review, response.ok, let result = response.reviewResult {
-            if json {
-                try printJSON(result)
-                return 0
-            }
-            switch result.decision {
-            case .approved: print("Approved")
-            case .changesRequested: print("Changes requested")
-            case .dismissed: print("Review dismissed")
-            case .timedOut: print("Review timed out")
-            }
-            if !result.formattedNotes.isEmpty { print(result.formattedNotes) }
-            let failedCropCount = result.failedCropCount ?? 0
-            if failedCropCount > 0 {
-                let crops = failedCropCount == 1 ? "visual crop" : "visual crops"
-                printError("Warning: Upload failed for \(failedCropCount) \(crops). No local Mac path was sent for the failed uploads.")
-            }
-            return result.decision == .dismissed || result.decision == .timedOut ? 2 : 0
+        if request.command == .reviewStatus {
+            return try printReviewStatus(response, json: json)
         }
-        if response.ok, request.review?.wait == true {
-            throw CLIError.missingReviewResult
+        if request.command == .review, response.ok {
+            if let result = response.reviewResult {
+                if json {
+                    try printJSON(result)
+                    return 0
+                }
+                return printReviewResult(result)
+            }
+            if request.review?.wait == true {
+                throw CLIError.missingReviewResult
+            }
         }
         if json {
             try printJSON(response)
+            if !response.ok, request.command == .review, response.conflict == true {
+                printError(response.message ?? "Review request conflicts with an existing review.")
+            }
         } else if !response.ok {
-            printError(response.message ?? "Request failed.")
+            let fallback = response.conflict == true ? "Review request conflicts with an existing review." : "Request failed."
+            printError(response.message ?? fallback)
+        } else if request.command == .review {
+            if let message = response.message { print(message) }
+            if let id = response.reviewID { print("Review ID: \(id.uuidString)") }
         } else if request.command == .ping {
             print(String(format: "%.2f ms", roundTripMs))
         } else if request.command == .status {
@@ -82,6 +88,49 @@ public enum GlanceCLI {
             print(message)
         }
         return response.ok ? 0 : 1
+    }
+
+    private static func printReviewStatus(_ response: IPCResponse, json: Bool) throws -> Int32 {
+        guard response.ok else {
+            printError(response.message ?? "Review status request failed.")
+            return 1
+        }
+        if json {
+            if let receipt = response.reviewReceipt {
+                try printJSON(receipt)
+            } else {
+                try printJSON(response)
+            }
+            return 0
+        }
+        guard let receipt = response.reviewReceipt else {
+            if let message = response.message { print(message) }
+            return 0
+        }
+        if let result = receipt.result {
+            return printReviewResult(result, reviewID: receipt.reviewID)
+        }
+        print("\(receipt.state.rawValue.capitalized) (\(receipt.reviewID.uuidString))")
+        if let deadline = receipt.deadlineAt { print("Deadline: \(deadline.ISO8601Format())") }
+        if receipt.hasParkedDraft { print("Parked draft available.") }
+        return 0
+    }
+
+    private static func printReviewResult(_ result: ReviewResult, reviewID: UUID? = nil) -> Int32 {
+        switch result.decision {
+        case .approved: print("Approved")
+        case .changesRequested: print("Changes requested")
+        case .dismissed: print("Review dismissed")
+        case .timedOut: print("Review timed out")
+        }
+        if let reviewID { print("Review ID: \(reviewID.uuidString)") }
+        if !result.formattedNotes.isEmpty { print(result.formattedNotes) }
+        let failedCropCount = result.failedCropCount ?? 0
+        if failedCropCount > 0 {
+            let crops = failedCropCount == 1 ? "visual crop" : "visual crops"
+            printError("Warning: Upload failed for \(failedCropCount) \(crops). No local Mac path was sent for the failed uploads.")
+        }
+        return result.decision == .dismissed || result.decision == .timedOut ? 2 : 0
     }
 
     private static func printStatus(_ response: IPCResponse) {
@@ -105,16 +154,20 @@ public enum GlanceCLI {
         print(String(decoding: try encoder.encode(value), as: UTF8.self))
     }
 
-    static func send(_ request: IPCRequest, launch: Bool) throws -> (IPCResponse, Double) {
+    static func send(
+        _ request: IPCRequest, launch: Bool, socketPath: String = GlanceConstants.socketPath
+    ) throws -> (IPCResponse, Double) {
         let timeout: TimeInterval
         if request.command == .review, let review = request.review, review.wait {
             timeout = (review.timeoutSeconds ?? ReviewTiming.defaultSeconds) + 5
+        } else if request.command == .reviewStatus, request.wait == true {
+            timeout = (request.timeoutSeconds ?? ReviewTiming.defaultSeconds) + 5
         } else {
             timeout = 2
         }
 
         do {
-            return try roundTrip(request, timeout: timeout)
+            return try roundTrip(request, socketPath: socketPath, timeout: timeout)
         } catch let error where isUnavailable(error) {
             guard launch else { throw CLIError.notListening }
             try launchApp()
@@ -123,20 +176,22 @@ public enum GlanceCLI {
             while DispatchTime.now().uptimeNanoseconds < deadline {
                 let remaining = Double(deadline - min(deadline, DispatchTime.now().uptimeNanoseconds)) / 1_000_000_000
                 do {
-                    _ = try roundTrip(IPCRequest(command: .ping), timeout: remaining)
+                    _ = try roundTrip(IPCRequest(command: .ping), socketPath: socketPath, timeout: remaining)
                 } catch let error where isUnavailable(error) {
                     Thread.sleep(forTimeInterval: min(0.025, remaining))
                     continue
                 }
-                return try roundTrip(request, timeout: timeout)
+                return try roundTrip(request, socketPath: socketPath, timeout: timeout)
             }
             throw CLIError.launchTimeout
         }
     }
 
-    private static func roundTrip(_ request: IPCRequest, timeout: TimeInterval) throws -> (IPCResponse, Double) {
+    private static func roundTrip(
+        _ request: IPCRequest, socketPath: String, timeout: TimeInterval
+    ) throws -> (IPCResponse, Double) {
         let start = DispatchTime.now().uptimeNanoseconds
-        let response = try UnixSocketClient.send(request, timeout: timeout)
+        let response = try UnixSocketClient.send(request, to: socketPath, timeout: timeout)
         return (response, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
     }
 

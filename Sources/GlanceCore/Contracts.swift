@@ -236,6 +236,7 @@ public struct ReviewReceipt: Codable, Sendable, Equatable {
 
 public struct ParkedDraftSnapshot: Codable, Sendable, Equatable {
     public var notes: [SteeringNote]
+    public var draftID: UUID?
     public var draftPath: String?
     public var draftAnchor: SteeringAnchor?
     public var draftText: String
@@ -243,18 +244,22 @@ public struct ParkedDraftSnapshot: Codable, Sendable, Equatable {
     public var activeCandidateIndex: Int?
     public var cursorLine: Int?
     public var snapshotArtifactPaths: [String: String]
+    public var noteCandidateKeys: [UUID: String]
 
     public init(
         notes: [SteeringNote] = [],
+        draftID: UUID? = nil,
         draftPath: String? = nil,
         draftAnchor: SteeringAnchor? = nil,
         draftText: String = "",
         draftElement: DOMElementInfo? = nil,
         activeCandidateIndex: Int? = nil,
         cursorLine: Int? = nil,
-        snapshotArtifactPaths: [String: String] = [:]
+        snapshotArtifactPaths: [String: String] = [:],
+        noteCandidateKeys: [UUID: String] = [:]
     ) {
         self.notes = notes
+        self.draftID = draftID
         self.draftPath = draftPath
         self.draftAnchor = draftAnchor
         self.draftText = draftText
@@ -262,6 +267,26 @@ public struct ParkedDraftSnapshot: Codable, Sendable, Equatable {
         self.activeCandidateIndex = activeCandidateIndex
         self.cursorLine = cursorLine
         self.snapshotArtifactPaths = snapshotArtifactPaths
+        self.noteCandidateKeys = noteCandidateKeys
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case notes, draftID, draftPath, draftAnchor, draftText, draftElement
+        case activeCandidateIndex, cursorLine, snapshotArtifactPaths, noteCandidateKeys
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        notes = try container.decodeIfPresent([SteeringNote].self, forKey: .notes) ?? []
+        draftID = try container.decodeIfPresent(UUID.self, forKey: .draftID)
+        draftPath = try container.decodeIfPresent(String.self, forKey: .draftPath)
+        draftAnchor = try container.decodeIfPresent(SteeringAnchor.self, forKey: .draftAnchor)
+        draftText = try container.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        draftElement = try container.decodeIfPresent(DOMElementInfo.self, forKey: .draftElement)
+        activeCandidateIndex = try container.decodeIfPresent(Int.self, forKey: .activeCandidateIndex)
+        cursorLine = try container.decodeIfPresent(Int.self, forKey: .cursorLine)
+        snapshotArtifactPaths = try container.decodeIfPresent([String: String].self, forKey: .snapshotArtifactPaths) ?? [:]
+        noteCandidateKeys = try container.decodeIfPresent([UUID: String].self, forKey: .noteCandidateKeys) ?? [:]
     }
 
     public var hasDraftOrNotes: Bool {
@@ -998,6 +1023,7 @@ public protocol HUDPresenting: AnyObject {
     func updateReloadResult(_ document: LoadedDocument)
     func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot?
     func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID)
+    func restoreParkedDraft(_ draft: ParkedDraftSnapshot, snapshots: [String: Data], for reviewID: UUID)
     func exportActiveSnapshots(for reviewID: UUID) -> [String: Data]
 }
 
@@ -1074,6 +1100,10 @@ public extension HUDPresenting {
     func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot? { nil }
 
     func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID) {}
+
+    func restoreParkedDraft(_ draft: ParkedDraftSnapshot, snapshots: [String: Data], for reviewID: UUID) {
+        restoreParkedDraft(draft, for: reviewID)
+    }
 
     func exportActiveSnapshots(for reviewID: UUID) -> [String: Data] { [:] }
 

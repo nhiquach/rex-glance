@@ -104,8 +104,14 @@ public struct GlanceMCPServer: Sendable {
         if containsNul(input.base) || containsNul(input.pwd) || containsNul(input.path) ||
            containsNul(input.compareBefore) || containsNul(input.server) ||
            containsNul(input.block) || containsNul(input.session) || containsNul(input.url) ||
+           containsNul(input.idempotencyKey) ||
            (input.paths?.contains(where: { $0.utf8.contains(0) }) == true) {
             throw RPCError.invalid("String arguments must not contain NUL bytes.")
+        }
+        let idempotencyKey = input.idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if idempotencyKey == "" { throw RPCError.invalid("idempotency_key must be nonempty.") }
+        if let timeout = input.timeoutSeconds, !ReviewTiming.isValid(timeout) {
+            throw RPCError.invalid("timeout_seconds must be a positive supported duration.")
         }
         if let base = input.base, base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw RPCError.invalid("base must be nonempty.")
@@ -163,9 +169,6 @@ public struct GlanceMCPServer: Sendable {
             if let before = input.compareBefore, before.isEmpty || paths.count != 1 {
                 throw RPCError.invalid("compare_before requires exactly one after path and a nonempty before path.")
             }
-            if let timeout = input.timeoutSeconds, !ReviewTiming.isValid(timeout) {
-                throw RPCError.invalid("timeout_seconds must be a positive supported duration.")
-            }
             let callouts: [AgentCallout]
             do {
                 callouts = try (input.callouts ?? []).map(CLIArguments.parseCallout)
@@ -183,9 +186,30 @@ public struct GlanceMCPServer: Sendable {
             try targets.forEach(validateWebTarget)
             let review = ReviewRequest(
                 targets: targets, question: input.question, actions: actions, wait: input.wait ?? true,
-                timeoutSeconds: input.timeoutSeconds
+                timeoutSeconds: input.timeoutSeconds, idempotencyKey: idempotencyKey
             )
             request = IPCRequest(command: .review, review: review)
+        case .reviewStatus:
+            let reviewID: UUID?
+            if let value = input.reviewId {
+                guard let id = UUID(uuidString: value) else {
+                    throw RPCError.invalid("review_id must be a valid UUID.")
+                }
+                reviewID = id
+            } else {
+                reviewID = nil
+            }
+            guard (reviewID != nil) != (idempotencyKey != nil) else {
+                throw RPCError.invalid(
+                    reviewID != nil && idempotencyKey != nil
+                        ? "Provide either review_id or idempotency_key, not both."
+                        : "Provide review_id or idempotency_key."
+                )
+            }
+            request = IPCRequest(
+                command: .reviewStatus, reviewID: reviewID, idempotencyKey: idempotencyKey,
+                wait: input.wait ?? false, timeoutSeconds: input.timeoutSeconds
+            )
         }
         do {
             let response = try transport(request)
@@ -197,6 +221,11 @@ public struct GlanceMCPServer: Sendable {
                     return Self.content("Rex Glance did not return a review decision.", isError: true)
                 }
                 return try Self.jsonContent(response)
+            case .reviewStatus:
+                guard let receipt = response.reviewReceipt else {
+                    return Self.content("Rex Glance did not return a review receipt.", isError: true)
+                }
+                return try Self.jsonContent(receipt)
             case .preview:
                 return Self.content(response.message ?? "HUD summoned")
             case .inbox:
@@ -250,6 +279,8 @@ public struct GlanceMCPServer: Sendable {
         var session: String?
         var wait: Bool?
         var timeoutSeconds: Double?
+        var reviewId: String?
+        var idempotencyKey: String?
 
         var targetWithEnvironmentDefaults: GlanceTarget {
             var environment = ProcessInfo.processInfo.environment
@@ -265,6 +296,7 @@ public struct GlanceMCPServer: Sendable {
         case review = "glance_request_review"
         case preview = "glance_show_preview"
         case inbox = "glance_inbox_list"
+        case reviewStatus = "glance_review_status"
 
         var properties: [String: [String: Any]] {
             let string: [String: Any] = ["type": "string"]
@@ -296,6 +328,14 @@ public struct GlanceMCPServer: Sendable {
                 properties["callouts"] = strings
                 properties["wait"] = ["type": "boolean", "default": true]
                 properties["timeout_seconds"] = ["type": "number", "exclusiveMinimum": 0]
+                properties["idempotency_key"] = nonEmptyString
+            case .reviewStatus:
+                return [
+                    "review_id": nonEmptyString,
+                    "idempotency_key": nonEmptyString,
+                    "wait": ["type": "boolean", "default": false],
+                    "timeout_seconds": ["type": "number", "exclusiveMinimum": 0],
+                ]
             case .preview:
                 properties["path"] = nonEmptyString
                 properties["line"] = ["type": "integer", "minimum": 1]
@@ -312,10 +352,14 @@ public struct GlanceMCPServer: Sendable {
             case .review: description = "Request human review of files or a live web page in Rex Glance."
             case .preview: description = "Open a file, a live web page, or a focused pane in the Rex Glance HUD."
             case .inbox: description = "List waiting review and agent status items."
+            case .reviewStatus:
+                description = "Check the status or retrieve the durable receipt of a Rex Glance review by review_id or idempotency_key."
             }
             var schema: [String: Any] = ["type": "object", "properties": properties, "additionalProperties": false]
             if self == .review {
                 schema["anyOf"] = [["required": ["paths"]], ["required": ["base"]], ["required": ["url"]]]
+            } else if self == .reviewStatus {
+                schema["anyOf"] = [["required": ["review_id"]], ["required": ["idempotency_key"]]]
             }
             return ["name": rawValue, "description": description, "inputSchema": schema]
         }
