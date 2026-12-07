@@ -238,6 +238,7 @@ struct SplitDiffView: View {
         for noteRow in noteTargetRows(for: row) {
             if session.composerRow == noteRow.id, session.queue.draft != nil { return true }
             guard let line = noteRow.line else { continue }
+            if let number = line.newLineNumber, !session.priorNotes(atNewLine: number).isEmpty { return true }
             if !presentation.notes(for: noteRow, line: line).isEmpty { return true }
         }
         return false

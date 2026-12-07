@@ -15,6 +15,7 @@ public final class AppCoordinator {
     private let enrichNotes: @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote]
     private var fetchTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
+    private var followUpTask: Task<Void, Never>?
     private var jumpTask: Task<Void, Never>?
     private var summonStart: DispatchTime?
     private var parkedReviews: [UUID: ParkedReview] = [:]
@@ -26,6 +27,7 @@ public final class AppCoordinator {
     private var pendingReviews: [UUID: PendingReview] = [:]
     private var restoredDrafts: [UUID: ParkedDraftSnapshot] = [:]
     private var restoredSnapshots: [UUID: [String: Data]] = [:]
+    private var restoredBaselines: [UUID: PendingReviewBaseline] = [:]
     private var isShuttingDown = false
     private var inspectedImages: [String: (LoadedDocument, GlanceTarget)] = [:]
     private var noteImageKeys: [UUID: String] = [:]
@@ -38,6 +40,37 @@ public final class AppCoordinator {
         var index: Int?
         var hasPresented = false
         var monitor: Task<Void, Never>?
+        var viewedArtifacts: [String: ArtifactSnapshotDigest] = [:]
+        var viewedTargetsByPath: [String: GlanceTarget] = [:]
+        var viewedTextByPath: [String: String] = [:]
+        var viewedTextByKey: [String: String] = [:]
+        var viewedOldLinesByKey: [String: [Int: String]] = [:]
+        var viewedOldLinesByPath: [String: [Int: String]] = [:]
+        var scopeCodeBaselines: [String: ScopeCodeBaseline] = [:]
+        var scopePaths: [String] = []
+        var baselineBranchPaths: Set<String>?
+        var followUp: FollowUpReviewContext?
+        var parent: ParentReview?
+        var hasRestoredBaseline = false
+
+        mutating func includeInScope(_ paths: [String]) {
+            var seen = Set(scopePaths)
+            scopePaths += paths.filter { seen.insert($0).inserted }
+        }
+    }
+
+    @MainActor
+    private struct ParentReview {
+        let result: ReviewResult?
+        let evidence: ReviewParentEvidence?
+        let scopePaths: Set<String>
+
+        init(entry: ReviewJournalEntry, evidence: ReviewParentEvidence?) {
+            result = entry.result
+            self.evidence = evidence
+            scopePaths = Set(evidence?.scopePaths ?? entry.result?.reviewedManifest?.scopePaths ??
+                entry.request.targets.compactMap(AppCoordinator.scopePath))
+        }
     }
 
     private struct Presentation {
@@ -180,6 +213,9 @@ public final class AppCoordinator {
         }
         hud.onSelectInboxItem = { [weak self] id in self?.openInboxItem(id: id) }
         hud.onJumpToOrigin = { [weak self] id in self?.jumpToOrigin(id) }
+        hud.onValidateApprove = { [weak self] reviewID in
+            await self?.validateApproval(for: reviewID) ?? .clean
+        }
         hud.onReloadDocument = { [weak self] in self?.reloadDocument() }
         hud.onCopyRecoverablePayload = { payload in
             NSPasteboard.general.clearContents()
@@ -196,6 +232,7 @@ public final class AppCoordinator {
             var snapshot = current.document
             snapshot.binaryData = pngData
             inspectedImages[key] = (snapshot, current.target)
+            bindFrame(pngData, to: current.key)
             if current.key != key {
                 inspectedImages[current.key] = (snapshot, current.target)
             }
@@ -204,7 +241,12 @@ public final class AppCoordinator {
         if var existing = inspectedImages[key] {
             existing.0.binaryData = pngData
             inspectedImages[key] = existing
+            bindFrame(pngData, to: key)
         }
+    }
+
+    private func bindFrame(_ data: Data, to key: String) {
+        activeReview?.viewedArtifacts[key]?.frameDigest = DeltaDiffEngine.frameDigest(for: data)
     }
 
     public func handle(_ request: IPCRequest) async -> IPCResponse {
@@ -364,6 +406,9 @@ public final class AppCoordinator {
                     journal.loadSnapshotData(at: $0, for: entry.reviewID)
                 }
             }
+            if entry.state == .pending, let baseline = journal.loadPendingBaseline(for: entry.reviewID) {
+                restoredBaselines[entry.reviewID] = baseline
+            }
             if entry.state == .pending { scheduleReview(entry) }
             enqueueReview(entry, summon: false)
         }
@@ -457,8 +502,14 @@ public final class AppCoordinator {
         guard !isShuttingDown else { return }
         isShuttingDown = true
         if journal.directory != nil {
-            if let id = activeReview?.request.reviewID { persistDraft(for: id, images: inspectedImages) }
-            for (id, parked) in parkedReviews { persistDraft(for: id, images: parked.images) }
+            if let review = activeReview {
+                persistPendingBaseline(for: review)
+                persistDraft(for: review.request.reviewID, images: inspectedImages)
+            }
+            for (id, parked) in parkedReviews {
+                persistPendingBaseline(for: parked.review)
+                persistDraft(for: id, images: parked.images)
+            }
             resetPresentation()
             for id in Array(pendingReviews.keys) { resolveWaiters(id, response: shutdownResponse(id)) }
             for item in inbox.items where item.kind == .reviewRequest {
@@ -491,6 +542,8 @@ public final class AppCoordinator {
         fetchTask = nil
         reloadTask?.cancel()
         reloadTask = nil
+        followUpTask?.cancel()
+        followUpTask = nil
         jumpTask?.cancel()
         jumpTask = nil
         session = UUID()
@@ -530,6 +583,7 @@ public final class AppCoordinator {
         parkedReviews[id] = ParkedReview(
             review: review, presentation: currentPresentation, images: inspectedImages, noteKeys: noteImageKeys
         )
+        persistPendingBaseline(for: review)
         persistDraft(for: id, images: inspectedImages)
         let hasDraft = hud.hasParkedDraft(for: id) || restoredDrafts[id]?.hasDraftOrNotes == true
         inbox.update(id: id) { $0.hasParkedDraft = hasDraft }
@@ -559,11 +613,24 @@ public final class AppCoordinator {
         if !hud.isVisible { advanceInbox() }
     }
 
+    private func persistPendingBaseline(for review: ActiveReview) {
+        let baseline = PendingReviewBaseline(
+            viewedArtifacts: review.viewedArtifacts,
+            viewedTargetsByKey: review.viewedTargetsByPath,
+            viewedTextByPath: review.viewedTextByPath,
+            scopeCodeBaselines: review.scopeCodeBaselines,
+            baselineBranchPaths: review.baselineBranchPaths?.sorted(),
+            scopePaths: review.scopePaths
+        )
+        journal.savePendingBaseline(baseline, for: review.request.reviewID)
+    }
+
     private func finishInboxItem(_ id: UUID, response: IPCResponse? = nil) {
         inbox.remove(id: id)
         parkedReviews.removeValue(forKey: id)
         restoredDrafts.removeValue(forKey: id)
         restoredSnapshots.removeValue(forKey: id)
+        restoredBaselines.removeValue(forKey: id)
         hud.clearParkedState(for: id)
         publishInbox()
         if let response { resolveWaiters(id, response: response) }
@@ -620,7 +687,7 @@ public final class AppCoordinator {
         let candidates: [ExtractedCandidate] = request.targets.count > 1 ? request.targets.map { target in
             let path = target.path ?? Self.targetLabel(target)
             return ExtractedCandidate(
-                rawPath: path, resolvedPath: PathExtractor.resolve(path, pwd: target.pwd),
+                rawPath: path, resolvedPath: Self.scopePath(target) ?? path,
                 line: target.line, column: target.column, sourceHint: target.server ?? "review"
             )
         } : []
@@ -634,6 +701,20 @@ public final class AppCoordinator {
         if let parked {
             inspectedImages = parked.images
             noteImageKeys = parked.noteKeys
+        } else if let baseline = restoredBaselines.removeValue(forKey: request.reviewID) {
+            activeReview?.viewedArtifacts = baseline.viewedArtifacts
+            activeReview?.viewedTargetsByPath = baseline.viewedTargetsByKey
+            activeReview?.viewedTextByPath = baseline.viewedTextByPath
+            activeReview?.scopeCodeBaselines = baseline.scopeCodeBaselines
+            activeReview?.baselineBranchPaths = baseline.baselineBranchPaths.map(Set.init)
+            activeReview?.scopePaths = baseline.scopePaths
+            activeReview?.hasRestoredBaseline = true
+        }
+        activeReview?.includeInScope(request.targets.flatMap(Self.scopePaths(for:)))
+        if let parentID = request.parentReviewID, activeReview?.parent == nil,
+           let entry = journal.entry(for: parentID), entry.state != .pending {
+            activeReview?.parent = ParentReview(entry: entry, evidence: journal.loadParentEvidence(for: parentID))
+            activeReview?.followUp = FollowUpReviewContext(parentReviewID: parentID)
         }
         let session = self.session
         // Loading has no completion callback. A HUD park clears the active review synchronously.
@@ -666,7 +747,8 @@ public final class AppCoordinator {
 
     private func reviewResponse(
         _ reviewID: UUID, decision: ReviewDecision, notes: [SteeringNote] = [], outcome: DeliveryOutcome? = nil,
-        failedCropCount: Int? = nil
+        failedCropCount: Int? = nil, reviewedManifest: ReviewedManifest? = nil,
+        parentEvidence: ReviewParentEvidence? = nil
     ) -> IPCResponse {
         let entry = journal.entry(for: reviewID)
         if let entry, entry.state != .pending {
@@ -679,9 +761,9 @@ public final class AppCoordinator {
             reviewID: reviewID, decision: decision, notes: notes,
             formattedNotes: notes.isEmpty ? "" : SteeringFormatter.format(notes),
             deliveryOutcome: supportsReviewLifecycle || failedCropCount != nil ? outcome : nil,
-            failedCropCount: failedCropCount
+            failedCropCount: failedCropCount, reviewedManifest: reviewedManifest
         )
-        guard let saved = journal.recordCompletion(result, for: reviewID) else {
+        guard let saved = journal.recordCompletion(result, parentEvidence: parentEvidence, for: reviewID) else {
             return .init(ok: false, message: "Could not persist review decision.", reviewID: reviewID, reviewReceipt: entry?.receipt)
         }
         if let outcome { lastDeliveryOutcome = outcome }
@@ -715,6 +797,10 @@ public final class AppCoordinator {
                 var document = try await source.fetch(target: fetchTarget)
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
                 self.fetchTask = nil
+                if target.diffBaseRef != nil, self.activeReview?.baselineBranchPaths == nil {
+                    self.activeReview?.baselineBranchPaths = Self.branchPaths(in: document)
+                    self.activeReview?.includeInScope(document.candidates.map(\.resolvedPath))
+                }
                 if candidates.isEmpty, let review = self.activeReview, review.candidates.isEmpty,
                    let index = self.restoredDrafts[review.request.reviewID]?.activeCandidateIndex,
                    document.candidates.indices.contains(index),
@@ -731,6 +817,10 @@ public final class AppCoordinator {
                     review.candidates[reviewIndex].column = document.target.column
                     document.candidates = review.candidates
                     self.activeReview = review
+                }
+                if let review = self.activeReview, review.scopeCodeBaselines.isEmpty {
+                    await self.captureInitialScopeBaselines(primary: document, target: target, session: session)
+                    guard !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
                 }
                 self.present(document, target: target, frame: frame, session: session, reviewIndex: reviewIndex)
             } catch {
@@ -797,16 +887,15 @@ public final class AppCoordinator {
     private func present(
         _ document: LoadedDocument, target: GlanceTarget, frame: CGRect?, session: UUID, reviewIndex: Int? = nil
     ) {
-        var resolved = target
-        resolved.path = document.resolvedPath
-        resolved.line = document.target.line ?? target.line
-        resolved.column = document.target.column ?? target.column
-        if let base = target.diffBaseRef, !base.isEmpty {
-            resolved.pwd = document.target.pwd ?? target.pwd
-            resolved.mode = document.target.mode
-            resolved.literalPath = document.target.literalPath
+        var inspectedTarget = target
+        inspectedTarget.path = document.resolvedPath
+        inspectedTarget.line = document.target.line ?? target.line
+        inspectedTarget.column = document.target.column ?? target.column
+        if target.diffBaseRef != nil {
+            inspectedTarget.pwd = document.target.pwd ?? target.pwd
+            inspectedTarget.mode = document.target.mode
+            inspectedTarget.literalPath = document.target.literalPath
         }
-        let inspectedTarget = resolved
         remember(inspectedTarget)
         let presentationKey = reviewIndex.map { "candidate:\($0):\(document.resolvedPath)" } ?? document.resolvedPath
         let presentation = Presentation(
@@ -814,6 +903,11 @@ public final class AppCoordinator {
         )
         currentPresentation = presentation
         activeReview?.target = inspectedTarget
+        recordViewedArtifact(presentation)
+        if case .webURL = document.kind, inspectedImages[presentationKey] == nil {
+            // Keep the viewed web target addressable if its frame arrives after a candidate switch.
+            inspectedImages[presentationKey] = (document, inspectedTarget)
+        }
         if case .image = document.kind {
             inspectedImages[presentationKey] = (document, inspectedTarget)
             if reviewIndex == nil { inspectedImages[document.resolvedPath] = (document, inspectedTarget) }
@@ -828,7 +922,7 @@ public final class AppCoordinator {
                     return
                 }
                 let next = Self.target(for: candidate, from: inspectedTarget)
-                self.fetch(next, frame: frame, candidates: document.candidates)
+                self.fetch(next, frame: frame, candidates: self.currentPresentation?.document.candidates ?? document.candidates)
             }
         }
 
@@ -843,7 +937,8 @@ public final class AppCoordinator {
                 reviewID: request.reviewID, question: request.question, actions: item?.isExpired == true ? [] : request.actions,
                 deadlineAt: supportsReviewLifecycle ? item?.deadlineAt : nil,
                 originLabel: supportsReviewLifecycle ? Self.originLabel(originTarget) : nil,
-                canJumpToOrigin: supportsReviewLifecycle && originTarget.blockID != nil
+                canJumpToOrigin: supportsReviewLifecycle && originTarget.blockID != nil,
+                parentReviewID: request.parentReviewID, followUp: review.followUp
             )
             let restored = restoredDrafts.removeValue(forKey: request.reviewID)
             let snapshots = restoredSnapshots.removeValue(forKey: request.reviewID)
@@ -873,6 +968,7 @@ public final class AppCoordinator {
             if let snapshots {
                 restoreInspectedImages(snapshots, request: request, presentation: presentation)
             }
+            scanFollowUpSiblings(presentation)
             hud.updateDeliveryNotice(item?.lastDelivery)
             if item?.hasParkedDraft == true {
                 inbox.update(id: request.reviewID) { $0.hasParkedDraft = false }
@@ -934,9 +1030,12 @@ public final class AppCoordinator {
     ) {
         for (key, data) in snapshots {
             if key == presentation.key || key == presentation.document.resolvedPath {
-                var document = presentation.document
-                document.binaryData = data
-                inspectedImages[key] = (document, presentation.target)
+                if case .webURL = presentation.document.kind {
+                    var document = presentation.document
+                    document.binaryData = data
+                    inspectedImages[key] = (document, presentation.target)
+                    bindFrame(data, to: presentation.key)
+                }
                 continue
             }
             let parts = key.split(separator: ":", maxSplits: 2)
@@ -1024,26 +1123,543 @@ public final class AppCoordinator {
         }
     }
 
+    private static func scopePath(_ target: GlanceTarget) -> String? {
+        guard let path = target.path, !path.isEmpty else { return nil }
+        if GlanceURLParser.hasWebScheme(path) { return path }
+        return PathExtractor.resolve(path, pwd: target.pwd)
+    }
+
+    private static func scopePaths(for target: GlanceTarget) -> [String] {
+        var paths: [String] = []
+        if let path = scopePath(target) { paths.append(path) }
+        if let before = target.compareBeforePath, !before.isEmpty {
+            let resolved = GlanceURLParser.hasWebScheme(before) ? before : PathExtractor.resolve(before, pwd: target.pwd)
+            if !paths.contains(resolved) { paths.append(resolved) }
+        }
+        return paths
+    }
+
+    private static func scopeBaselineKey(server: String?, path: String) -> String {
+        "\(server ?? "local")::\(path)"
+    }
+
+    nonisolated private static func isDeletedDocument(_ document: LoadedDocument) -> Bool {
+        guard isCode(document.kind) else { return false }
+        let empty = (document.textContent ?? "").isEmpty
+        return empty && !document.diffHunks.isEmpty &&
+            document.diffHunks.allSatisfy { $0.lines.allSatisfy { $0.kind == .deletion } }
+    }
+
+    private static func oldLines(from hunks: [DiffHunk]) -> [Int: String] {
+        var result: [Int: String] = [:]
+        for hunk in hunks {
+            for line in hunk.lines {
+                if let oldNumber = line.oldLineNumber { result[oldNumber] = line.text }
+            }
+        }
+        return result
+    }
+
+    private func captureInitialScopeBaselines(primary: LoadedDocument, target: GlanceTarget, session: UUID) async {
+        guard let review = activeReview else { return }
+        let primaryKey = Self.scopeBaselineKey(server: target.server, path: primary.resolvedPath)
+        var pendingTargets: [(String, GlanceTarget)] = []
+        var seen: Set<String> = [primaryKey]
+        let candidates = review.request.targets + primary.candidates.map { candidate in
+            var candidateTarget = Self.target(for: candidate, from: target)
+            candidateTarget.literalPath = true
+            return candidateTarget
+        }
+        for candidate in candidates {
+            guard candidate.mode != .web, let path = Self.scopePath(candidate), !GlanceURLParser.hasWebScheme(path) else {
+                continue
+            }
+            if case .image = UnifiedDiffParser.detectContentKind(path: path, sizeBytes: 0, limitBytes: 1) {
+                continue
+            }
+            let key = Self.scopeBaselineKey(server: candidate.server, path: path)
+            guard seen.insert(key).inserted else { continue }
+            pendingTargets.append((key, configuredTarget(candidate)))
+        }
+        let batch = Array(pendingTargets.prefix(24))
+        guard !batch.isEmpty else { return }
+        let source = self.source
+        let fetched: [(String, GlanceTarget, LoadedDocument?, Bool)] = await withTaskGroup(
+            of: (String, GlanceTarget, LoadedDocument?, Bool).self
+        ) { group in
+            for (key, itemTarget) in batch {
+                group.addTask {
+                    do {
+                        let doc = try await source.fetch(target: itemTarget)
+                        return (key, itemTarget, doc, true)
+                    } catch {
+                        return (key, itemTarget, nil, !Self.isMissingFile(error))
+                    }
+                }
+            }
+            var results: [(String, GlanceTarget, LoadedDocument?, Bool)] = []
+            for await item in group { results.append(item) }
+            return results
+        }
+        guard !Task.isCancelled, self.session == session, var updated = activeReview,
+              updated.request.reviewID == review.request.reviewID else { return }
+        for (key, itemTarget, doc, existed) in fetched {
+            if let doc, Self.isCode(doc.kind) {
+                let resolved = resolvedTarget(itemTarget, for: doc)
+                let docKey = Self.scopeBaselineKey(server: resolved.server, path: doc.resolvedPath)
+                let baseline = ScopeCodeBaseline(
+                    target: resolved, path: doc.resolvedPath,
+                    contentDigest: DeltaDiffEngine.contentDigest(for: doc.textContent),
+                    diffDigest: DeltaDiffEngine.diffDigest(for: doc.diffHunks),
+                    exists: !Self.isDeletedDocument(doc)
+                )
+                if updated.scopeCodeBaselines[docKey] == nil {
+                    updated.scopeCodeBaselines[docKey] = baseline
+                }
+                updated.includeInScope([doc.resolvedPath])
+            } else if !existed, let path = Self.scopePath(itemTarget) {
+                if updated.scopeCodeBaselines[key] == nil {
+                    updated.scopeCodeBaselines[key] = ScopeCodeBaseline(
+                        target: itemTarget, path: path, contentDigest: nil, diffDigest: nil, exists: false
+                    )
+                }
+            }
+        }
+        activeReview = updated
+    }
+
+    private static func branchPaths(in document: LoadedDocument) -> Set<String> {
+        Set(document.candidates.isEmpty ? [document.resolvedPath] : document.candidates.map(\.resolvedPath))
+    }
+
+    private func resolvedTarget(_ target: GlanceTarget, for document: LoadedDocument) -> GlanceTarget {
+        var resolved = configuredTarget(target)
+        resolved.path = document.resolvedPath
+        resolved.pwd = document.target.pwd ?? target.pwd
+        resolved.line = document.target.line ?? target.line
+        resolved.column = document.target.column ?? target.column
+        resolved.literalPath = true
+        if target.diffBaseRef != nil { resolved.mode = document.target.mode }
+        return resolved
+    }
+
+    nonisolated private static func isCode(_ kind: ContentKind) -> Bool {
+        switch kind {
+        case .code, .json, .markdown: return true
+        default: return false
+        }
+    }
+
+    private func recordViewedArtifact(_ presentation: Presentation, isExplicitReload: Bool = false) {
+        guard var review = activeReview else { return }
+        let document = presentation.document
+        let target = resolvedTarget(presentation.target, for: document)
+        let path = document.resolvedPath
+        let content = DeltaDiffEngine.contentDigest(for: document.textContent)
+        let diff = DeltaDiffEngine.diffDigest(for: document.diffHunks)
+        let previous = review.viewedArtifacts[presentation.key]
+        let frame: String?
+        switch document.kind {
+        case .image: frame = DeltaDiffEngine.frameDigest(for: document.binaryData)
+        case .webURL:
+            frame = previous?.frameDigest ?? inspectedImages[presentation.key]?.0.binaryData.flatMap(DeltaDiffEngine.frameDigest)
+        default: frame = nil
+        }
+        let isCodeDoc = Self.isCode(document.kind)
+        let preserveRestoredCodeDigest = isCodeDoc && !isExplicitReload && review.hasRestoredBaseline && previous != nil
+        if !preserveRestoredCodeDigest {
+            review.viewedArtifacts[presentation.key] = ArtifactSnapshotDigest(
+                host: target.server ?? "local", worktree: target.pwd, base: target.diffBaseRef, path: path,
+                diffSide: isCodeDoc ? (diff != nil && target.mode != .file ? "diff" : "file") : nil,
+                contentDigest: content, diffDigest: diff, frameDigest: frame
+            )
+        }
+        if isCodeDoc {
+            let baselineKey = Self.scopeBaselineKey(server: target.server, path: path)
+            if isExplicitReload || review.scopeCodeBaselines[baselineKey] == nil {
+                review.scopeCodeBaselines[baselineKey] = ScopeCodeBaseline(
+                    target: target, path: path, contentDigest: content, diffDigest: diff,
+                    exists: !Self.isDeletedDocument(document)
+                )
+            }
+            if let text = document.textContent {
+                review.viewedTextByPath[path] = text
+                review.viewedTextByKey[presentation.key] = text
+            }
+            let oldLines = Self.oldLines(from: document.diffHunks)
+            if !oldLines.isEmpty {
+                review.viewedOldLinesByPath[path] = oldLines
+                review.viewedOldLinesByKey[presentation.key] = oldLines
+            }
+        }
+        review.viewedTargetsByPath[presentation.key] = target
+        review.includeInScope(document.candidates.map(\.resolvedPath) + [path])
+        classifyFollowUp(document, target: target, diffDigest: diff, review: &review)
+        activeReview = review
+        if journal.directory != nil {
+            persistPendingBaseline(for: review)
+        }
+    }
+
+    private static func matchingPath(_ path: String, in paths: Set<String>, pwd: String?) -> String? {
+        if paths.contains(path) { return path }
+        let normalized = PathExtractor.resolve(path, pwd: pwd)
+        if paths.contains(normalized) { return normalized }
+        let matches = paths.filter { PathExtractor.resolve($0, pwd: pwd) == normalized }
+        if matches.count == 1 { return matches.first }
+        // A bare filename can identify an anchor only if it is unique in the review scope.
+        let filename = (path as NSString).lastPathComponent
+        guard path == filename else { return nil }
+        let filenames = paths.filter { ($0 as NSString).lastPathComponent == filename }
+        return filenames.count == 1 ? filenames.first : nil
+    }
+
+    private func classifyFollowUp(
+        _ document: LoadedDocument, target: GlanceTarget, diffDigest: String?, review: inout ActiveReview
+    ) {
+        guard Self.isCode(document.kind), let parent = review.parent, var followUp = review.followUp else { return }
+        let path = document.resolvedPath
+        let paths = Set(review.scopePaths).union(parent.scopePaths).union([path])
+        let oldText = parent.evidence?.textByPath[path]
+        let newText = document.textContent ?? ""
+        let isNew = !parent.scopePaths.contains(path) && oldText == nil
+        let notes = (parent.result?.notes ?? []).filter {
+            Self.matchingPath($0.path, in: paths, pwd: target.pwd) == path
+        }
+
+        if let baseline = oldText ?? (isNew ? "" : nil) {
+            followUp.deltaHunksByPath[path] = DeltaDiffEngine.diff(
+                oldText: baseline, newText: newText, contextLines: appearance.diffContextLines
+            )
+        }
+        followUp.priorNotesByPath[path] = DeltaDiffEngine.resolvePriorNotes(
+            notes, anchorLinesByNoteID: parent.evidence?.anchorLinesByNoteID ?? [:],
+            currentLines: DeltaDiffEngine.lines(in: newText)
+        )
+        let parentArtifact = parent.result?.reviewedManifest?.viewedArtifacts.first {
+            $0.path == path && $0.host == (target.server ?? "local") && $0.worktree == target.pwd
+        }
+        if !notes.isEmpty {
+            followUp.candidateTags[path] = .requestedFix
+        } else if isNew {
+            followUp.candidateTags[path] = .newFile
+        } else if oldText != nil || parentArtifact != nil {
+            let textChanged = oldText.map { $0 != newText } ??
+                (DeltaDiffEngine.contentDigest(for: document.textContent) != parentArtifact?.contentDigest)
+            let diffChanged = parentArtifact.map { $0.diffDigest != diffDigest } ?? false
+            followUp.candidateTags[path] = textChanged || diffChanged ? .incidentalEdit : .unchangedSinceParent
+        } else {
+            followUp.candidateTags.removeValue(forKey: path)
+        }
+        review.followUp = followUp
+    }
+
+    private func scanFollowUpSiblings(_ presentation: Presentation) {
+        followUpTask?.cancel()
+        followUpTask = nil
+        guard let review = activeReview, review.followUp != nil else { return }
+        let candidates = review.request.targets + presentation.document.candidates.map { candidate in
+            var target = Self.target(for: candidate, from: presentation.target)
+            target.literalPath = true
+            return target
+        }
+        var seen = Set(review.viewedArtifacts.values.map(\.path))
+        let siblings = candidates.filter { target in
+            guard let path = Self.scopePath(target), !GlanceURLParser.hasWebScheme(path), target.mode != .web
+            else { return false }
+            return seen.insert(path).inserted
+        }
+        let targets = Array(siblings.prefix(24)).map(configuredTarget)
+        guard !targets.isEmpty else { return }
+        let session = self.session
+        let id = review.request.reviewID
+        let source = self.source
+        followUpTask = Task { [weak self] in
+            for target in targets {
+                guard !Task.isCancelled else { return }
+                guard let document = try? await source.fetch(target: target) else { continue }
+                guard let self, !Task.isCancelled, self.session == session,
+                      var current = self.activeReview, current.request.reviewID == id else { return }
+                guard !current.viewedArtifacts.values.contains(where: { $0.path == document.resolvedPath }) else { continue }
+                current.includeInScope([document.resolvedPath])
+                self.classifyFollowUp(
+                    document, target: self.resolvedTarget(target, for: document),
+                    diffDigest: DeltaDiffEngine.diffDigest(for: document.diffHunks), review: &current
+                )
+                self.activeReview = current
+            }
+            guard let self, !Task.isCancelled, self.session == session,
+                  let current = self.activeReview, current.request.reviewID == id else { return }
+            self.hud.updateFollowUpContext(current.followUp, for: id)
+        }
+    }
+
+    private func validateApproval(for reviewID: UUID) async -> ApprovalValidationResult {
+        guard let review = activeReview, review.request.reviewID == reviewID else { return .clean }
+        guard fetchTask == nil && reloadTask == nil else {
+            return .unreachable(detail: "Wait for file to finish loading.")
+        }
+        let session = self.session
+        let viewedCode = review.viewedArtifacts.filter { $0.value.diffSide != nil }
+        let viewedVisualPaths = Set(inspectedImages.values.map { $0.0.resolvedPath })
+        func isVisualPath(_ path: String) -> Bool {
+            if viewedVisualPaths.contains(path) || GlanceURLParser.hasWebScheme(path) { return true }
+            if case .image = UnifiedDiffParser.detectContentKind(path: path, sizeBytes: 0, limitBytes: 1) { return true }
+            return false
+        }
+        if viewedCode.isEmpty, review.scopeCodeBaselines.isEmpty, review.request.targets.allSatisfy({ target in
+            if target.mode == .web { return true }
+            if let path = Self.scopePath(target) { return isVisualPath(path) }
+            if let paths = review.baselineBranchPaths, !paths.isEmpty { return paths.allSatisfy(isVisualPath) }
+            return false
+        }) {
+            return .clean
+        }
+        var changed: Set<String> = []
+        var added: Set<String> = []
+        var deleted: Set<String> = []
+        var branchDocuments: [(GlanceTarget, LoadedDocument)] = []
+
+        let branchTargets = review.request.targets.filter {
+            $0.diffBaseRef != nil && $0.mode != .web && !GlanceURLParser.hasWebScheme($0.path ?? "")
+        }
+        for branch in branchTargets {
+            let target = configuredTarget(branch)
+            let baseline = review.baselineBranchPaths ?? []
+            do {
+                let document = try await source.fetch(target: target)
+                branchDocuments.append((target, document))
+                let paths = Self.branchPaths(in: document)
+                added.formUnion(paths.subtracting(baseline))
+                deleted.formUnion(baseline.subtracting(paths))
+            } catch TransportError.noBranchChanges {
+                deleted.formUnion(baseline)
+            } catch {
+                if Self.isMissingFile(error), let path = Self.scopePath(branch) {
+                    deleted.insert(path)
+                } else {
+                    return .unreachable(detail: error.localizedDescription)
+                }
+            }
+        }
+
+        // Build unified list of all code targets in scope (viewed + unopened baselines).
+        struct CodeCheckItem: Sendable {
+            let key: String
+            let target: GlanceTarget
+            let path: String
+            let contentDigest: String?
+            let diffDigest: String?
+            let expectedExists: Bool
+        }
+        var checksByKey: [String: CodeCheckItem] = [:]
+        for (key, baseline) in review.scopeCodeBaselines {
+            checksByKey[key] = CodeCheckItem(
+                key: key, target: configuredTarget(baseline.target), path: baseline.path,
+                contentDigest: baseline.contentDigest, diffDigest: baseline.diffDigest, expectedExists: baseline.exists
+            )
+        }
+        for (key, digest) in viewedCode {
+            guard let target = review.viewedTargetsByPath[key] else { continue }
+            let baselineKey = Self.scopeBaselineKey(server: target.server, path: digest.path)
+            let expectedExists = review.scopeCodeBaselines[baselineKey]?.exists ?? true
+            checksByKey[baselineKey] = CodeCheckItem(
+                key: baselineKey, target: configuredTarget(target), path: digest.path,
+                contentDigest: digest.contentDigest, diffDigest: digest.diffDigest, expectedExists: expectedExists
+            )
+        }
+        let items = checksByKey.values.sorted { $0.key < $1.key }
+
+        enum CheckOutcome: Sendable {
+            case clean(CodeCheckItem, String?, String?, Bool)
+            case changed(String)
+            case deleted(String)
+            case unreachable(String)
+        }
+
+        let source = self.source
+        func runPass(_ targets: [CodeCheckItem], reuseBranchDocs: Bool) async -> [CheckOutcome] {
+            await withTaskGroup(of: CheckOutcome.self) { group in
+                for item in targets {
+                    guard !deleted.contains(item.path) else { continue }
+                    let reusable = reuseBranchDocs ? branchDocuments.first(where: { branchTarget, doc in
+                        doc.resolvedPath == item.path &&
+                        doc.target.server == item.target.server &&
+                        branchTarget.diffBaseRef == item.target.diffBaseRef
+                    })?.1 : nil
+                    group.addTask {
+                        do {
+                            let fresh: LoadedDocument
+                            if let reusable {
+                                fresh = reusable
+                            } else {
+                                fresh = try await source.fetch(target: item.target)
+                            }
+                            let freshDeleted = Self.isDeletedDocument(fresh)
+                            if freshDeleted && item.expectedExists {
+                                return .deleted(item.path)
+                            }
+                            let freshContent = DeltaDiffEngine.contentDigest(for: fresh.textContent)
+                            let freshDiff = DeltaDiffEngine.diffDigest(for: fresh.diffHunks)
+                            if fresh.resolvedPath != item.path ||
+                                freshContent != item.contentDigest ||
+                                freshDiff != item.diffDigest {
+                                return .changed(item.path)
+                            }
+                            return .clean(item, freshContent, freshDiff, !freshDeleted)
+                        } catch {
+                            guard Self.isMissingFile(error) else {
+                                return .unreachable(error.localizedDescription)
+                            }
+                            return item.expectedExists ? .deleted(item.path) : .clean(item, nil, nil, false)
+                        }
+                    }
+                }
+                var outcomes: [CheckOutcome] = []
+                for await outcome in group { outcomes.append(outcome) }
+                return outcomes
+            }
+        }
+
+        let firstPass = await runPass(items, reuseBranchDocs: true)
+        var verifiedItems: [CodeCheckItem] = []
+        for outcome in firstPass {
+            switch outcome {
+            case let .clean(item, _, _, _): verifiedItems.append(item)
+            case let .changed(path): changed.insert(path)
+            case let .deleted(path): deleted.insert(path)
+            case let .unreachable(detail): return .unreachable(detail: detail)
+            }
+        }
+
+        // Stability verification pass when validating multiple files so a file edited
+        // while a slower sibling fetch was in flight is caught before approval completes.
+        if changed.isEmpty && added.isEmpty && deleted.isEmpty && verifiedItems.count > 1 {
+            let secondPass = await runPass(verifiedItems, reuseBranchDocs: false)
+            for outcome in secondPass {
+                switch outcome {
+                case .clean: break
+                case let .changed(path): changed.insert(path)
+                case let .deleted(path): deleted.insert(path)
+                case let .unreachable(detail): return .unreachable(detail: detail)
+                }
+            }
+        }
+
+        guard !Task.isCancelled, self.session == session, let activeReview,
+              activeReview.request.reviewID == reviewID,
+              fetchTask == nil && reloadTask == nil,
+              activeReview.viewedArtifacts.filter({ $0.value.diffSide != nil }) == viewedCode,
+              activeReview.viewedTargetsByPath == review.viewedTargetsByPath,
+              activeReview.baselineBranchPaths == review.baselineBranchPaths else {
+            return .unreachable(detail: "The active review changed during validation.")
+        }
+        changed.subtract(deleted)
+        guard !changed.isEmpty || !added.isEmpty || !deleted.isEmpty else { return .clean }
+        return .drifted(changedPaths: changed.sorted(), addedPaths: added.sorted(), deletedPaths: deleted.sorted())
+    }
+
+    nonisolated private static func isMissingFile(_ error: Error) -> Bool {
+        if let transport = error as? TransportError {
+            switch transport {
+            case .missingPath, .invalidPath: return true
+            case .fallbackFailed: break
+            default: return false
+            }
+        }
+        if let processError = error as? ProcessRunnerError {
+            switch processError {
+            case let .failed(_, exitCode, stderr):
+                if exitCode == 255 { return false }
+                let lower = stderr.lowercased()
+                return lower.contains("no such file") || lower.contains("does not exist") || lower.contains("not found")
+            case .timedOut: return false
+            }
+        }
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain,
+           [CocoaError.fileReadNoSuchFile.rawValue, CocoaError.fileNoSuchFile.rawValue].contains(error.code) {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) { return true }
+        let detail = error.localizedDescription.lowercased()
+        let connectivityErrors = ["connection refused", "connection reset", "could not resolve hostname",
+                                  "network is unreachable", "connection timed out", "host key verification failed",
+                                  "permission denied"]
+        if connectivityErrors.contains(where: detail.contains) { return false }
+        return detail.contains("no such file") || detail.contains("file not found") ||
+            detail.contains("does not exist") || detail.contains("file is missing") || detail.contains("missing file")
+    }
+
     private func reloadDocument() {
         guard let presentation = currentPresentation, fetchTask == nil, hud.isVisible else { return }
         reloadTask?.cancel()
+        followUpTask?.cancel()
         activeReview?.target = presentation.target
         activeReview?.index = presentation.candidateIndex
         let session = self.session
-        let target = configuredTarget(presentation.target)
+        let target = activeReview?.viewedTargetsByPath[presentation.key] ?? configuredTarget(presentation.target)
+        let branch = activeReview?.request.targets.first { $0.diffBaseRef != nil }.map(configuredTarget)
         reloadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                var document = try await source.fetch(target: target)
+                var branchDocument: LoadedDocument?
+                var branchPaths: Set<String>?
+                if let branch {
+                    do {
+                        let loaded = try await source.fetch(target: branch)
+                        branchDocument = loaded
+                        branchPaths = Self.branchPaths(in: loaded)
+                    } catch TransportError.noBranchChanges {
+                        branchPaths = []
+                    }
+                }
+                try Task.checkCancellation()
+                var document: LoadedDocument
+                if let branch, let branchDocument, self.resolvedTarget(branch, for: branchDocument) == target {
+                    document = branchDocument
+                } else {
+                    document = try await source.fetch(target: target)
+                }
                 guard !Task.isCancelled, self.session == session, hud.isVisible else { return }
-                if document.candidates.isEmpty { document.candidates = presentation.document.candidates }
+                reloadTask = nil
+                if let branchPaths, var review = activeReview {
+                    review.baselineBranchPaths = branchPaths
+                    let explicit = review.request.targets.flatMap(Self.scopePaths(for:))
+                    let candidateOrder = branchDocument?.candidates.map(\.resolvedPath) ?? Array(branchPaths).sorted()
+                    var rebuilt: [String] = []
+                    var seen: Set<String> = []
+                    for path in explicit + candidateOrder + [document.resolvedPath] where seen.insert(path).inserted {
+                        rebuilt.append(path)
+                    }
+                    review.scopePaths = rebuilt
+                    let activeSet = Set(rebuilt)
+                    review.scopeCodeBaselines = review.scopeCodeBaselines.filter { activeSet.contains($0.value.path) }
+                    activeReview = review
+                    await self.captureInitialScopeBaselines(primary: document, target: target, session: session)
+                    guard !Task.isCancelled, self.session == session, hud.isVisible else { return }
+                }
+                if let review = activeReview, !review.candidates.isEmpty {
+                    document.candidates = review.candidates
+                } else if branch != nil {
+                    document.candidates = branchDocument?.candidates ?? []
+                } else if document.candidates.isEmpty {
+                    document.candidates = presentation.document.candidates
+                }
                 var updated = presentation
                 updated.document = document
                 currentPresentation = updated
+                activeReview?.target = updated.target
+                recordViewedArtifact(updated, isExplicitReload: true)
                 if case .image = document.kind { inspectedImages[updated.key] = (document, updated.target) }
                 hud.updateReloadResult(document)
+                if let review = activeReview, review.followUp != nil {
+                    hud.updateFollowUpContext(review.followUp, for: review.request.reviewID)
+                    scanFollowUpSiblings(updated)
+                }
             } catch {
                 guard !Task.isCancelled, self.session == session, hud.isVisible else { return }
+                reloadTask = nil
                 hud.showError(error.localizedDescription, anchorFrame: nil)
             }
         }
@@ -1080,7 +1696,48 @@ public final class AppCoordinator {
         }
         // Write-ahead commit: durably persist the accepted decision BEFORE removing inbox/UI or awaiting enrichment.
         // If journal storage is temporarily unavailable, keep the inbox item, timer, waiters, and notes recoverable!
-        let initialResponse = reviewResponse(id, decision: decision, notes: notes)
+        let review = isStillActive ? activeReview : parkedReviews[id]?.review
+        let noteKeysForEvidence = isStillActive ? noteImageKeys : (parkedReviews[id]?.noteKeys ?? [:])
+        var manifest: ReviewedManifest?
+        var parentEvidence: ReviewParentEvidence?
+        if let review, decision == .approved || decision == .changesRequested {
+            manifest = ReviewedManifest(
+                parentReviewID: request.parentReviewID,
+                viewedArtifacts: review.viewedArtifacts.sorted { $0.key < $1.key }.map(\.value),
+                scopePaths: review.scopePaths
+            )
+            let paths = Set(review.viewedTextByPath.keys)
+            var linesByKey: [String: [String]] = [:]
+            var anchorLines: [UUID: [String]] = [:]
+            for note in notes {
+                guard case let .lines(start, end, _, side) = note.anchor, start >= 1, end >= start else { continue }
+                let boundKey = noteKeysForEvidence[note.id]
+                let path = Self.matchingPath(note.path, in: paths, pwd: nil) ??
+                    Self.matchingPath(note.path, in: paths, pwd: review.request.targets.first?.pwd)
+                if side == .old {
+                    let oldMap = boundKey.flatMap { review.viewedOldLinesByKey[$0] }
+                        ?? path.flatMap { review.viewedOldLinesByPath[$0] }
+                    if let oldMap {
+                        let extracted = (start...end).compactMap { oldMap[$0] }
+                        if extracted.count == end - start + 1 { anchorLines[note.id] = extracted }
+                    }
+                    continue
+                }
+                let textKey = boundKey ?? path
+                let text = boundKey.flatMap { review.viewedTextByKey[$0] }
+                    ?? path.flatMap { review.viewedTextByPath[$0] }
+                guard let textKey, let text else { continue }
+                let lines = linesByKey[textKey] ?? DeltaDiffEngine.lines(in: text)
+                linesByKey[textKey] = lines
+                if end <= lines.count { anchorLines[note.id] = Array(lines[(start - 1)..<end]) }
+            }
+            parentEvidence = ReviewParentEvidence(
+                textByPath: review.viewedTextByPath, anchorLinesByNoteID: anchorLines, scopePaths: review.scopePaths
+            )
+        }
+        let initialResponse = reviewResponse(
+            id, decision: decision, notes: notes, reviewedManifest: manifest, parentEvidence: parentEvidence
+        )
         guard initialResponse.ok else {
             completingReviews.remove(id)
             let recovered = ParkedDraftSnapshot(
@@ -1140,7 +1797,7 @@ public final class AppCoordinator {
                 reviewID: id, decision: decision, notes: enriched,
                 formattedNotes: enriched.isEmpty ? "" : SteeringFormatter.format(enriched),
                 deliveryOutcome: self.supportsReviewLifecycle || !failures.isEmpty ? finalOutcome : nil,
-                failedCropCount: failures.isEmpty ? nil : failures.count
+                failedCropCount: failures.isEmpty ? nil : failures.count, reviewedManifest: manifest
             )
             let updatedEntry = self.journal.updateCompletion(finalResult, for: id)
             if let finalOutcome { self.lastDeliveryOutcome = finalOutcome }

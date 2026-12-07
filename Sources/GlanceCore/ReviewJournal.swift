@@ -3,6 +3,65 @@ import Darwin
 import Foundation
 import os
 
+public struct ReviewParentEvidence: Codable, Sendable, Equatable {
+    public var textByPath: [String: String]
+    public var anchorLinesByNoteID: [UUID: [String]]
+    public var scopePaths: [String]
+
+    public init(textByPath: [String: String], anchorLinesByNoteID: [UUID: [String]], scopePaths: [String]) {
+        self.textByPath = textByPath
+        self.anchorLinesByNoteID = anchorLinesByNoteID
+        self.scopePaths = scopePaths
+    }
+}
+
+public struct ScopeCodeBaseline: Codable, Sendable, Equatable {
+    public var target: GlanceTarget
+    public var path: String
+    public var contentDigest: String?
+    public var diffDigest: String?
+    public var exists: Bool
+
+    public init(
+        target: GlanceTarget,
+        path: String,
+        contentDigest: String? = nil,
+        diffDigest: String? = nil,
+        exists: Bool = true
+    ) {
+        self.target = target
+        self.path = path
+        self.contentDigest = contentDigest
+        self.diffDigest = diffDigest
+        self.exists = exists
+    }
+}
+
+public struct PendingReviewBaseline: Codable, Sendable, Equatable {
+    public var viewedArtifacts: [String: ArtifactSnapshotDigest]
+    public var viewedTargetsByKey: [String: GlanceTarget]
+    public var viewedTextByPath: [String: String]
+    public var scopeCodeBaselines: [String: ScopeCodeBaseline]
+    public var baselineBranchPaths: [String]?
+    public var scopePaths: [String]
+
+    public init(
+        viewedArtifacts: [String: ArtifactSnapshotDigest] = [:],
+        viewedTargetsByKey: [String: GlanceTarget] = [:],
+        viewedTextByPath: [String: String] = [:],
+        scopeCodeBaselines: [String: ScopeCodeBaseline] = [:],
+        baselineBranchPaths: [String]? = nil,
+        scopePaths: [String] = []
+    ) {
+        self.viewedArtifacts = viewedArtifacts
+        self.viewedTargetsByKey = viewedTargetsByKey
+        self.viewedTextByPath = viewedTextByPath
+        self.scopeCodeBaselines = scopeCodeBaselines
+        self.baselineBranchPaths = baselineBranchPaths
+        self.scopePaths = scopePaths
+    }
+}
+
 public struct ReviewJournalEntry: Codable, Sendable, Equatable {
     public var reviewID: UUID
     public var idempotencyKey: String?
@@ -74,6 +133,8 @@ public final class ReviewJournal: Sendable {
     private struct State {
         var entries: [UUID: ReviewJournalEntry] = [:]
         var reviewIDsByKey: [String: UUID] = [:]
+        var parentEvidence: [UUID: ReviewParentEvidence] = [:]
+        var pendingBaselines: [UUID: PendingReviewBaseline] = [:]
         var readable = true
     }
 
@@ -134,6 +195,7 @@ public final class ReviewJournal: Sendable {
         let question: String?
         let actions: [ReviewAction]
         let timeoutSeconds: Double?
+        let parentReviewID: UUID?
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -167,14 +229,17 @@ public final class ReviewJournal: Sendable {
         )
         let payload = Payload(
             targets: request.targets.map(NormalizedTarget.init), question: request.question, actions: request.actions,
-            timeoutSeconds: request.timeoutSeconds
+            timeoutSeconds: request.timeoutSeconds, parentReviewID: request.parentReviewID
         )
         // Payload contains only types with nonthrowing JSON representations under this strategy.
         return digest(try! encoder.encode(payload))
     }
 
-    private static func matchesFingerprint(_ entry: ReviewJournalEntry, fingerprint: String) -> Bool {
-        entry.payloadFingerprint == fingerprint || Self.fingerprint(for: entry.request) == fingerprint
+    private static func matchesFingerprint(
+        _ entry: ReviewJournalEntry, fingerprint: String, parentReviewID: UUID?
+    ) -> Bool {
+        guard entry.request.parentReviewID == parentReviewID else { return false }
+        return entry.payloadFingerprint == fingerprint || Self.fingerprint(for: entry.request) == fingerprint
     }
 
     public func enqueue(_ request: ReviewRequest, deadlineAt: Date?) -> ReviewJournalEnqueueOutcome {
@@ -182,11 +247,11 @@ public final class ReviewJournal: Sendable {
         let fingerprint = Self.fingerprint(for: request)
         return withTransaction { state in
             if let key, let id = state.reviewIDsByKey[key], let entry = state.entries[id] {
-                return Self.matchesFingerprint(entry, fingerprint: fingerprint)
+                return Self.matchesFingerprint(entry, fingerprint: fingerprint, parentReviewID: request.parentReviewID)
                     ? .existing(entry) : .conflict(existingReviewID: id, key: key)
             }
             if let entry = state.entries[request.reviewID] {
-                return Self.matchesFingerprint(entry, fingerprint: fingerprint)
+                return Self.matchesFingerprint(entry, fingerprint: fingerprint, parentReviewID: request.parentReviewID)
                     ? .existing(entry) : .conflict(existingReviewID: entry.reviewID, key: request.reviewID.uuidString)
             }
             var normalized = request
@@ -261,6 +326,92 @@ public final class ReviewJournal: Sendable {
         }
     }
 
+    @discardableResult
+    public func savePendingBaseline(_ baseline: PendingReviewBaseline, for reviewID: UUID) -> Bool {
+        withTransaction { state in
+            guard state.readable, let entry = state.entries[reviewID], entry.state == .pending else { return false }
+            guard let folder = artifactFolder(for: reviewID) else {
+                state.pendingBaselines[reviewID] = baseline
+                return true
+            }
+            do {
+                for directory in [folder.deletingLastPathComponent(), folder] {
+                    try Self.createEvidenceDirectory(directory)
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                try Self.atomicWrite(encoder.encode(baseline), to: folder.appendingPathComponent("pending-baseline.json"))
+                return true
+            } catch {
+                Self.logger.error("Cannot save pending baseline: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }
+    }
+
+    public func loadPendingBaseline(for reviewID: UUID) -> PendingReviewBaseline? {
+        withReadReload { state in
+            guard state.readable, let entry = state.entries[reviewID], entry.state == .pending else { return nil }
+            guard let folder = artifactFolder(for: reviewID) else { return state.pendingBaselines[reviewID] }
+            guard [folder.deletingLastPathComponent(), folder].allSatisfy(Self.isDirectoryNoFollow),
+                  let data = Self.readRegularFileNoFollow(at: folder.appendingPathComponent("pending-baseline.json").path)
+            else { return nil }
+            return try? JSONDecoder().decode(PendingReviewBaseline.self, from: data)
+        }
+    }
+
+    @discardableResult
+    public func saveParentEvidence(_ evidence: ReviewParentEvidence, for reviewID: UUID) -> Bool {
+        withTransaction { state in
+            guard state.readable, let entry = state.entries[reviewID] else { return false }
+            // Do not overwrite evidence already sealed on a completed entry.
+            if entry.state != .pending, Self.existingParentEvidence(for: reviewID, state: state, folder: artifactFolder(for: reviewID)) != nil {
+                return false
+            }
+            return Self.writeParentEvidence(evidence, for: reviewID, state: &state, folder: artifactFolder(for: reviewID))
+        }
+    }
+
+    private static func writeParentEvidence(
+        _ evidence: ReviewParentEvidence, for reviewID: UUID, state: inout State, folder: URL?
+    ) -> Bool {
+        guard let folder else {
+            state.parentEvidence[reviewID] = evidence
+            return true
+        }
+        let snapshots = folder.appendingPathComponent("snapshots")
+        do {
+            for directory in [folder.deletingLastPathComponent(), folder, snapshots] {
+                try Self.createEvidenceDirectory(directory)
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            try Self.atomicWrite(encoder.encode(evidence), to: snapshots.appendingPathComponent("parent-evidence.json"))
+            return true
+        } catch {
+            Self.logger.error("Cannot save parent evidence: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private static func existingParentEvidence(
+        for reviewID: UUID, state: State, folder: URL?
+    ) -> ReviewParentEvidence? {
+        guard let folder else { return state.parentEvidence[reviewID] }
+        let snapshots = folder.appendingPathComponent("snapshots")
+        guard [folder.deletingLastPathComponent(), folder, snapshots].allSatisfy(Self.isDirectoryNoFollow),
+              let data = Self.readRegularFileNoFollow(at: snapshots.appendingPathComponent("parent-evidence.json").path)
+        else { return nil }
+        return try? JSONDecoder().decode(ReviewParentEvidence.self, from: data)
+    }
+
+    public func loadParentEvidence(for reviewID: UUID) -> ReviewParentEvidence? {
+        withReadReload { state in
+            guard state.readable, state.entries[reviewID] != nil else { return nil }
+            return Self.existingParentEvidence(for: reviewID, state: state, folder: artifactFolder(for: reviewID))
+        }
+    }
+
     public func loadSnapshotData(at path: String, for reviewID: UUID) -> Data? {
         state.withLock { _ in
             guard let folder = artifactFolder(for: reviewID) else { return nil }
@@ -285,11 +436,17 @@ public final class ReviewJournal: Sendable {
     }
 
     public func recordCompletion(
-        _ result: ReviewResult, state receiptState: ReviewReceiptState = .completed, for reviewID: UUID
+        _ result: ReviewResult, state receiptState: ReviewReceiptState = .completed,
+        parentEvidence: ReviewParentEvidence? = nil, for reviewID: UUID
     ) -> ReviewJournalEntry? {
         withTransaction { state in
             guard var entry = state.entries[reviewID] else { return nil }
             guard entry.state == .pending else { return entry }
+            if let parentEvidence {
+                guard Self.writeParentEvidence(parentEvidence, for: reviewID, state: &state, folder: artifactFolder(for: reviewID)) else {
+                    return nil
+                }
+            }
             let now = Date()
             entry.state = result.decision == .timedOut ? .expired : receiptState
             entry.completedAt = now
@@ -300,8 +457,20 @@ public final class ReviewJournal: Sendable {
             }
             var entries = state.entries
             entries[reviewID] = entry
-            guard commit(entries, to: &state) else { return nil }
-            if entry.parkedDraft == nil, let folder = artifactFolder(for: reviewID) { Self.remove(folder) }
+            guard commit(entries, to: &state) else {
+                if parentEvidence != nil {
+                    state.parentEvidence.removeValue(forKey: reviewID)
+                    if let folder = artifactFolder(for: reviewID) {
+                        Self.remove(folder.appendingPathComponent("snapshots"))
+                    }
+                }
+                return nil
+            }
+            state.pendingBaselines.removeValue(forKey: reviewID)
+            if let folder = artifactFolder(for: reviewID) {
+                Self.remove(folder.appendingPathComponent("pending-baseline.json"))
+                if entry.parkedDraft == nil { Self.removeDraftPNGs(in: folder) }
+            }
             return entry
         }
     }
@@ -325,7 +494,7 @@ public final class ReviewJournal: Sendable {
             entry.updatedAt = Date()
             var entries = state.entries
             entries[reviewID] = entry
-            if commit(entries, to: &state), let folder = artifactFolder(for: reviewID) { Self.remove(folder) }
+            if commit(entries, to: &state), let folder = artifactFolder(for: reviewID) { Self.removeDraftPNGs(in: folder) }
         }
     }
 
@@ -341,8 +510,10 @@ public final class ReviewJournal: Sendable {
             for entry in pruned { entries.removeValue(forKey: entry.reviewID) }
             guard commit(entries, to: &state) else { return }
             for entry in pruned {
+                state.parentEvidence.removeValue(forKey: entry.reviewID)
                 if let key = entry.idempotencyKey { state.reviewIDsByKey.removeValue(forKey: key) }
-                if let folder = artifactFolder(for: entry.reviewID) { Self.remove(folder) }
+                if let folder = artifactFolder(for: entry.reviewID),
+                   Self.isDirectoryNoFollow(folder.deletingLastPathComponent()) { Self.remove(folder) }
             }
         }
     }
@@ -431,27 +602,57 @@ public final class ReviewJournal: Sendable {
             }
         }
         let artifactsRoot = directory.appendingPathComponent("artifacts")
-        if let folders = try? fm.contentsOfDirectory(at: artifactsRoot, includingPropertiesForKeys: nil) {
-            for folder in folders {
-                guard let id = UUID(uuidString: folder.lastPathComponent),
-                      let entry = entries[id], entry.parkedDraft != nil else {
-                    remove(folder)
-                    continue
-                }
-                let referenced = Set(entry.parkedDraft?.snapshotArtifactPaths.values.map {
-                    URL(fileURLWithPath: $0).lastPathComponent
-                } ?? [])
-                if let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
-                    for file in files where !referenced.contains(file.lastPathComponent) {
-                        remove(file)
+        guard isDirectoryNoFollow(artifactsRoot),
+              let folders = try? fm.contentsOfDirectory(at: artifactsRoot, includingPropertiesForKeys: nil) else { return }
+        for folder in folders {
+            guard let id = UUID(uuidString: folder.lastPathComponent),
+                  let entry = entries[id], isDirectoryNoFollow(folder) else {
+                remove(folder)
+                continue
+            }
+            let referenced = Set(entry.parkedDraft?.snapshotArtifactPaths.values.map {
+                URL(fileURLWithPath: $0).lastPathComponent
+            } ?? [])
+            guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            for file in files {
+                if file.lastPathComponent == "snapshots", isDirectoryNoFollow(file),
+                   let snapshots = try? fm.contentsOfDirectory(at: file, includingPropertiesForKeys: nil) {
+                    for snapshot in snapshots where snapshot.lastPathComponent != "parent-evidence.json" {
+                        remove(snapshot)
                     }
+                } else if file.lastPathComponent == "pending-baseline.json", entry.state == .pending {
+                    continue
+                } else if file.pathExtension != "png" || !referenced.contains(file.lastPathComponent) {
+                    remove(file)
                 }
             }
         }
     }
 
+    private static func removeDraftPNGs(in folder: URL) {
+        guard isDirectoryNoFollow(folder.deletingLastPathComponent()), isDirectoryNoFollow(folder),
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return }
+        for file in files where file.pathExtension == "png" { remove(file) }
+    }
+
+    private static func isDirectoryNoFollow(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func createEvidenceDirectory(_ url: URL) throws {
+        if mkdir(url.path, 0o700) != 0, errno != EEXIST {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { _ = Darwin.close(fd) }
+        guard fchmod(fd, 0o700) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    }
+
     private static func readRegularFileNoFollow(at path: String) -> Data? {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
         var info = stat()

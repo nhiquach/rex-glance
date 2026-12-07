@@ -287,7 +287,7 @@ enum InboxLifecycleTests {
 
     @MainActor
     private static func reloadAndMetrics() async throws {
-        let source = Source()
+        let source = Source(incrementVersionPerFetch: true)
         let environment = Environment(source: source)
         let coordinator = environment.coordinator
         let hud = environment.hud
@@ -444,6 +444,11 @@ enum InboxLifecycleTests {
         private var failingPaths: Set<String> = []
         private(set) var finishedDelayedFetches = 0
         private var fetchCount = 0
+        private let incrementVersionPerFetch: Bool
+
+        init(incrementVersionPerFetch: Bool = false) {
+            self.incrementVersionPerFetch = incrementVersionPerFetch
+        }
 
         nonisolated func canHandle(target: GlanceTarget) -> Bool { true }
         func delayNext(_ path: String) { delayedPath = path }
@@ -466,7 +471,7 @@ enum InboxLifecycleTests {
                               userInfo: [NSLocalizedDescriptionKey: "Missing \(path)"])
             }
             fetchCount += 1
-            let version = fetchCount
+            let version = incrementVersionPerFetch ? fetchCount : 1
             if delayedPath == path {
                 delayedPath = nil
                 await withCheckedContinuation { delayedFetch = $0 }

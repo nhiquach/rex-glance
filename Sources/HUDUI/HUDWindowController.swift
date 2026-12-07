@@ -102,6 +102,9 @@ public final class HUDWindowController: HUDPresenting {
     public var onSelectInboxItem: (@MainActor (UUID) -> Void)?
     public var onJumpToOrigin: (@MainActor (UUID?) -> Void)?
     public var onReloadDocument: (@MainActor () -> Void)?
+    public var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? {
+        didSet { activeSession?.onValidateApprove = onValidateApprove }
+    }
     public var onCopyRecoverablePayload: (@MainActor (String) -> Void)?
     public var onFirstSelectableReady: (@MainActor (String, String?) -> Void)?
 
@@ -285,12 +288,17 @@ public final class HUDWindowController: HUDPresenting {
         content.session?.deliveryNotice = outcome
     }
 
+    public func updateFollowUpContext(_ followUp: FollowUpReviewContext?, for reviewID: UUID) {
+        session(for: reviewID)?.updateFollowUp(followUp)
+    }
+
     public func updateReloadResult(_ document: LoadedDocument) {
         content.status = nil
         content.session?.applyReloadedDocument(document)
     }
 
     private func hidePanel() {
+        content.session?.cancelApprovalValidation()
         panel?.rememberSize()
         anchor = nil
         panel?.handleKey = nil
@@ -342,6 +350,7 @@ public final class HUDWindowController: HUDPresenting {
     }
 
     private func bindCallbacks(to session: HUDSession) {
+        session.onValidateApprove = onValidateApprove
         session.inboxItems = inboxItems
         session.activeInboxID = activeInboxID
         session.onCaptureSnapshot = { [weak self, weak session] key, data in
@@ -361,11 +370,7 @@ public final class HUDWindowController: HUDPresenting {
         session.onCopyRecoverablePayload = { [weak self] payload in self?.onCopyRecoverablePayload?(payload) }
         session.onFirstSelectableReady = { [weak self, weak session] kind, label in
             guard let self, let session, self.content.session === session else { return }
-            if kind == "hunk", session.document?.target.mode == .file {
-                self.onFirstSelectableReady?("line_file_only", nil)
-            } else {
-                self.onFirstSelectableReady?(kind, label)
-            }
+            self.onFirstSelectableReady?(kind, label)
         }
         session.isExpanded = panel?.isExpanded ?? false
         session.onToggleExpand = { [weak self, weak session] in
@@ -388,7 +393,8 @@ public final class HUDWindowController: HUDPresenting {
         case .webURL: session.onFirstSelectableReady?("web", nil)
         case .code, .markdown, .json:
             guard let navigation = session.navigation else { return }
-            let label = document.diffHunks.isEmpty && document.transportUsed == .rexTransport
+            let label = !(session.isFollowUpReview && session.showDeltaOnly) &&
+                navigation.hunks.isEmpty && document.transportUsed == .rexTransport
                 ? "Diff unavailable (file only)" : nil
             session.onFirstSelectableReady?(navigation.isDiff ? "hunk" : "line_file_only", label)
         case .binaryTooLarge, .binaryUnsupported: break

@@ -24,7 +24,11 @@ struct HUDContentView: View {
             header
             if let review = session.review { reviewBanner(review) }
             if let notice = session.deliveryNotice { deliveryBanner(notice) }
-            if session.candidates.count > 1 { candidateStrip }
+            if session.candidates.count > 1 ||
+                session.candidates.first.flatMap({ session.candidateDeltaTag(for: $0) }) != nil {
+                candidateStrip
+            }
+            if session.document != nil, !session.activePriorNotes.isEmpty { priorNoteStrip }
             Divider()
             Group {
                 switch session.phase {
@@ -60,6 +64,7 @@ struct HUDContentView: View {
                         .padding(10)
                 }
             }
+            if let notice = session.approvalBlockNotice { approvalBanner(notice) }
             if !session.queue.notes.isEmpty || session.queue.draft != nil {
                 NoteTray(session: session)
             } else if session.document != nil {
@@ -203,6 +208,7 @@ struct HUDContentView: View {
                         Text(review.originLabel ?? "Agent Review")
                             .font(.system(size: 11, weight: .semibold))
                             .lineLimit(1)
+                        if session.isFollowUpReview { metadata("Follow-up") }
                         if session.isReviewExpired {
                             expiredBadge
                         } else if let deadline = review.deadlineAt {
@@ -231,6 +237,7 @@ struct HUDContentView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if session.isFollowUpReview { deltaScopeControls }
             HStack(spacing: 7) {
                 Button("Park (Esc)", action: session.parkReview)
                 Button("Dismiss (⇧Esc)", action: session.dismissReview)
@@ -239,12 +246,22 @@ struct HUDContentView: View {
                     ReviewRequestChangesButton(session: session)
                 }
                 if review.actions.contains(.approve) {
-                    Button("Approve (⌘⇧A)", action: session.approveReview)
+                    Button(action: session.approveReview) {
+                        if session.isValidatingApproval {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("Checking…")
+                            }
+                        } else {
+                            Text("Approve (⌘⇧A)")
+                        }
+                    }
                         .fontWeight(.semibold)
                         .buttonStyle(.bordered)
                         .tint(.green)
                         .controlSize(.small)
                         .fixedSize()
+                        .disabled(!session.canApproveReview)
                         .help("Approve review (Command–Shift–A)")
                 }
             }
@@ -261,6 +278,175 @@ struct HUDContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+    }
+
+    private var deltaScopeControls: some View {
+        HStack(spacing: 8) {
+            Picker("Review scope", selection: Binding(
+                get: { session.showDeltaOnly },
+                set: { if $0 != session.showDeltaOnly { session.toggleDeltaScope() } }
+            )) {
+                Text("Delta").tag(true)
+                Text("Full Scope").tag(false)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            if session.showDeltaOnly, let document = session.document, session.activeDeltaHunks.isEmpty {
+                let tag = session.review?.followUp?.candidateTags[document.resolvedPath]
+                if tag == .unchangedSinceParent || (tag == nil && session.canReloadDocument) {
+                    Text("Unchanged since parent")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help("No changes since parent")
+                }
+            }
+        }
+    }
+
+    private func approvalBanner(_ notice: ApprovalBlockNotice) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(notice.title).fontWeight(.semibold)
+                let detail = Text(verbatim: notice.detail)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                ViewThatFits(in: .vertical) {
+                    detail.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { detail }
+                }
+                .frame(maxHeight: 84)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                switch notice {
+                case let .drifted(changed, _, _):
+                    HStack(spacing: 5) {
+                        if let firstOther = changed.first(where: { $0 != session.document?.resolvedPath }),
+                           let index = session.candidates.firstIndex(where: { $0.resolvedPath == firstOther }) {
+                            Button("Open \(URL(fileURLWithPath: firstOther).lastPathComponent)") {
+                                session.selectCandidate(index)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if session.canReloadDocument {
+                            Button("Reload (⌘R)") { session.onReloadDocument?() }
+                                .disabled(session.onReloadDocument == nil)
+                        }
+                    }
+                case .unreachable:
+                    Button("Retry Approve", action: session.approveReview)
+                        .disabled(!session.canApproveReview)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            Button {
+                session.approvalBlockNotice = nil
+            } label: {
+                Image(systemName: "xmark").padding(4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss approval notice")
+        }
+        .font(.system(size: 11))
+        .padding(8)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    private var priorNoteStrip: some View {
+        let unresolved = session.unresolvedPriorNotes
+        let unresolvedIDs = Set(unresolved.map(\.id))
+        let fileNotes = session.fileLevelPriorNotes
+        let resolved = session.activePriorNotes.filter {
+            $0.resolvedStartLine != nil && !unresolvedIDs.contains($0.id)
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            if !fileNotes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(fileNotes) { resolution in
+                        HStack(alignment: .top, spacing: 6) {
+                            Label("Prior file note", systemImage: "doc.text")
+                                .fontWeight(.semibold)
+                            Text(verbatim: resolution.note.note)
+                                .textSelection(.enabled)
+                        }
+                        .font(.system(size: 11))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(7)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            if !unresolved.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    unresolvedPriorNoteCards(unresolved).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { unresolvedPriorNoteCards(unresolved) }
+                }
+                .frame(maxHeight: 150)
+            }
+            if !resolved.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 5) {
+                        ForEach(resolved) { resolution in
+                            if let line = resolution.resolvedStartLine {
+                                Button("Prior note · L\(line)") { session.jumpToPriorNote(resolution) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(session.navigation == nil)
+                                    .help(resolution.note.note)
+                            }
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 7)
+    }
+
+    private func unresolvedPriorNoteCards(_ notes: [PriorNoteResolution]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(notes) { resolution in
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(resolution.kind == .deleted ? "Prior note anchor deleted" : "Ambiguous prior anchor",
+                          systemImage: "text.bubble")
+                        .fontWeight(.semibold)
+                    Text(verbatim: resolution.note.note).textSelection(.enabled)
+                    if resolution.kind == .deleted {
+                        let snippet = resolution.originalAnchorLines.prefix(3).joined(separator: "\n")
+                        if !snippet.isEmpty {
+                            Text(verbatim: snippet).monospaced().foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 5) {
+                                ForEach(resolution.candidateStartLines, id: \.self) { line in
+                                    Button("Line \(line)") {
+                                        session.selectAmbiguousPriorAnchor(noteID: resolution.id, startLine: line)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(session.navigation == nil)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(7)
+                .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .font(.system(size: 11))
     }
 
     private var expiredBadge: some View {
@@ -330,8 +516,13 @@ struct HUDContentView: View {
                             session.selectCandidate(index)
                         } label: {
                             HStack(spacing: 5) {
-                                Text("\(index + 1)").monospacedDigit().foregroundStyle(.secondary)
+                                if session.candidates.count > 1 {
+                                    Text("\(index + 1)").monospacedDigit().foregroundStyle(.secondary)
+                                }
                                 Text(session.candidateLabel(candidate)).lineLimit(1)
+                                if let tag = session.candidateDeltaTag(for: candidate) {
+                                    deltaCandidateBadge(tag)
+                                }
                             }
                             .font(.system(size: 11, weight: index == session.candidateIndex ? .semibold : .regular))
                             .padding(.horizontal, 8)
@@ -345,13 +536,30 @@ struct HUDContentView: View {
                 }
             }
             .scrollIndicators(.hidden)
-            Text("⇥ / ⇧⇥")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .help("Tab and Shift–Tab cycle files")
+            if session.candidates.count > 1 {
+                Text("⇥ / ⇧⇥")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .help("Tab and Shift–Tab cycle files")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 7)
+    }
+
+    private func deltaCandidateBadge(_ tag: DeltaCandidateTag) -> some View {
+        let (title, color): (String, Color) = switch tag {
+        case .requestedFix: ("Fix", .green)
+        case .incidentalEdit: ("Incidental", .orange)
+        case .newFile: ("New", .teal)
+        case .unchangedSinceParent: ("Same", .secondary)
+        }
+        return Text(title)
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.13), in: Capsule())
     }
 
     @ViewBuilder

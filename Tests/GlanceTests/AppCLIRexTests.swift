@@ -408,7 +408,10 @@ enum AppCLIRexTests {
         try expect(whileWaiting.ok)
         environment.hud.decide(.approved)
         let completed = try await responseTask.value
-        try expectEqual(completed.reviewResult, ReviewResult(reviewID: review.reviewID, decision: .approved))
+        try expectEqual(completed.reviewResult?.reviewID, review.reviewID)
+        try expectEqual(completed.reviewResult?.decision, .approved)
+        try expectEqual(completed.reviewResult?.notes, [])
+        try expectEqual(completed.reviewResult?.reviewedManifest?.viewedArtifacts.map(\.path), ["/src/file.swift"])
     }
 
     @MainActor
@@ -438,10 +441,11 @@ enum AppCLIRexTests {
         environment.hud.decide(.changesRequested, notes: [note])
         let response = await responseTask.value
         try expect(response.ok)
-        try expectEqual(response.reviewResult, ReviewResult(
-            reviewID: review.reviewID, decision: .changesRequested, notes: [note],
-            formattedNotes: "Steering notes:\n- /src/next:12: Use the shared parser."
-        ))
+        try expectEqual(response.reviewResult?.reviewID, review.reviewID)
+        try expectEqual(response.reviewResult?.decision, .changesRequested)
+        try expectEqual(response.reviewResult?.notes, [note])
+        try expectEqual(response.reviewResult?.formattedNotes, "Steering notes:\n- /src/next:12: Use the shared parser.")
+        try expectEqual(response.reviewResult?.reviewedManifest?.viewedArtifacts.map(\.path), ["/src/first.swift", "/src/next:12"])
         try expect(environment.injector.submission == nil)
         try expect(!environment.hud.isVisible)
     }
@@ -468,7 +472,10 @@ enum AppCLIRexTests {
             try expectEqual(environment.hud.reviewContext?.question, "Ready to merge?")
         }
         environment.hud.decide(.approved)
-        try expectEqual(await pending.value.reviewResult, ReviewResult(reviewID: review.reviewID, decision: .approved))
+        let branchResult = await pending.value.reviewResult
+        try expectEqual(branchResult?.reviewID, review.reviewID)
+        try expectEqual(branchResult?.decision, .approved)
+        try expectEqual(branchResult?.reviewedManifest?.scopePaths, ["/src/first.swift", "/src/next.swift"])
     }
 
     @MainActor
@@ -488,7 +495,9 @@ enum AppCLIRexTests {
         environment.hud.decide(.approved)
         try await waitUntil { environment.hud.reviewContext?.reviewID == second.reviewID }
         let approved = await firstTask.value
-        try expectEqual(approved.reviewResult, ReviewResult(reviewID: first.reviewID, decision: .approved))
+        try expectEqual(approved.reviewResult?.reviewID, first.reviewID)
+        try expectEqual(approved.reviewResult?.decision, .approved)
+        try expectEqual(approved.reviewResult?.reviewedManifest?.viewedArtifacts.map(\.path), ["/first"])
         _ = await coordinator.handle(.init(command: .close))
         let closed = await secondTask.value
         try expectEqual(closed.reviewResult, ReviewResult(reviewID: second.reviewID, decision: .dismissed))

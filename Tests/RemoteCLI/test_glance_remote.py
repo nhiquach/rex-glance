@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / "scripts/glance-remote"
 TUNNEL = ROOT / "scripts/glance-tunnel.sh"
 REVIEW_ID = "64f2c4b8-41d2-418e-b659-539e2bbae6d9"
+PARENT_ID = "0DB9BEE8-2C36-43F4-88EE-989983EBC1C4"
 REVIEW_KEY = "build-42"
 FAILED_CROP_WARNING = (
     "Warning: Upload failed for 2 visual crops. "
@@ -262,6 +263,66 @@ class RemoteCLITests(unittest.TestCase):
                         self.assertEqual(result, reply(request)["reviewResult"])
                     else:
                         self.assertEqual(process.stdout, label + "\nLine 5: Check edge cases\n")
+
+    def test_delta_review_sends_normalized_parent_uuid(self):
+        parent = PARENT_ID.lower()
+        for flags in (["--parent", parent], [f"--parent={parent}"]):
+            with self.subTest(flags=flags):
+                process, request = self.exchange(
+                    ["review", "--local", "src/app.ts", *flags], {"ok": True, "message": "Review queued"},
+                )
+                self.assert_success(process)
+                self.assertEqual(request["review"]["parentReviewID"], PARENT_ID)
+
+    def test_delta_review_rejects_invalid_parent_before_contacting_socket(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(self.sock))
+            listener.listen()
+            listener.setblocking(False)
+            for flags, message in (
+                (["--parent"], "expected one argument"),
+                (["--parent", "not-a-uuid"], "requires a valid review UUID"),
+                (["--parent", ""], "requires a valid review UUID"),
+                (["--parent="], "requires a valid review UUID"),
+            ):
+                with self.subTest(flags=flags):
+                    process = self.run_cli("review", "--local", *flags)
+                    self.assertEqual(process.returncode, 2, process.stderr)
+                    self.assertEqual(process.stdout, "")
+                    self.assertIn("--parent", process.stderr)
+                    self.assertIn(message, process.stderr)
+                    with self.assertRaises(BlockingIOError):
+                        listener.accept()
+
+    def test_review_and_status_preserve_and_summarize_reviewed_manifest(self):
+        artifact = {
+            "host": "local", "worktree": "/repo", "base": "main", "path": "src/app.ts",
+            "diffSide": "working", "contentDigest": "content", "diffDigest": "diff",
+            "frameDigest": "frame", "viewed": True,
+        }
+        manifest = {
+            "parentReviewID": PARENT_ID, "capturedAt": 800000000,
+            "viewedArtifacts": [
+                artifact, dict(artifact, diffSide="base"), dict(artifact, path="src/lib.ts", viewed=False),
+            ],
+            "scopePaths": ["src/app.ts", "src/lib.ts"],
+        }
+        result = {"reviewID": REVIEW_ID, "decision": "approved", "reviewedManifest": manifest}
+        receipt = {"reviewID": REVIEW_ID, "state": "completed", "result": result}
+        queued = {"ok": True, "reviewID": REVIEW_ID, "reviewReceipt": receipt}
+        for args, response, expected_json, expected_text in (
+            (["review", "--local", "--wait"], {"ok": True, "reviewResult": result}, result, "Approved\n"),
+            (["review", "--local"], queued, queued, f"Review ID: {REVIEW_ID}\n"),
+            (["review", "status", REVIEW_ID], {"ok": True, "reviewReceipt": receipt},
+             receipt, f"Approved\nReview ID: {REVIEW_ID}\n"),
+        ):
+            with self.subTest(args=args):
+                process, _ = self.exchange([*args, "--json"], response)
+                self.assert_success(process)
+                self.assertEqual(json.loads(process.stdout), expected_json)
+                process, _ = self.exchange([*args, "--text"], response)
+                self.assert_success(process)
+                self.assertEqual(process.stdout, expected_text + f"Reviewed: 1/2 files (parent: {PARENT_ID})\n")
 
     def test_idempotent_review_enqueue(self):
         receipt = {

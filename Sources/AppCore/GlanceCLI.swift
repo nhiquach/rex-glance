@@ -72,6 +72,7 @@ public enum GlanceCLI {
         } else if request.command == .review {
             if let message = response.message { print(message) }
             if let id = response.reviewID { print("Review ID: \(id.uuidString)") }
+            if let manifest = response.reviewReceipt?.result?.reviewedManifest { printReviewedManifest(manifest) }
         } else if request.command == .ping {
             print(String(format: "%.2f ms", roundTripMs))
         } else if request.command == .status {
@@ -125,12 +126,20 @@ public enum GlanceCLI {
         }
         if let reviewID { print("Review ID: \(reviewID.uuidString)") }
         if !result.formattedNotes.isEmpty { print(result.formattedNotes) }
+        if let manifest = result.reviewedManifest { printReviewedManifest(manifest) }
         let failedCropCount = result.failedCropCount ?? 0
         if failedCropCount > 0 {
             let crops = failedCropCount == 1 ? "visual crop" : "visual crops"
             printError("Warning: Upload failed for \(failedCropCount) \(crops). No local Mac path was sent for the failed uploads.")
         }
         return result.decision == .dismissed || result.decision == .timedOut ? 2 : 0
+    }
+
+    private static func printReviewedManifest(_ manifest: ReviewedManifest) {
+        let scope = Set(manifest.scopePaths)
+        let viewed = Set(manifest.viewedArtifacts.filter(\.viewed).map(\.path)).intersection(scope)
+        let parent = manifest.parentReviewID.map { " (parent: \($0.uuidString))" } ?? ""
+        print("Reviewed: \(viewed.count)/\(scope.count) files\(parent)")
     }
 
     private static func printStatus(_ response: IPCResponse) {

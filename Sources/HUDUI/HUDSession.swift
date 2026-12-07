@@ -14,13 +14,20 @@ struct PreparedPreview: Sendable {
     let json: JSONTreeNode?
     let markdown: AttributedString?
 
-    init(_ document: LoadedDocument) {
+    init(_ document: LoadedDocument, hunks: [DiffHunk]) {
         let highlighter = SyntaxHighlighter()
         let language = document.language
         let source = document.textContent ?? ""
         syntax = highlighter.analyze(source, language: language)
+        deletedLines = Self.analyzeDeletedLines(in: hunks, language: language)
+        json = document.kind == .json ? try? JSONTreeNode.parse(source) : nil
+        markdown = document.kind == .markdown ? try? AttributedString(markdown: source) : nil
+    }
+
+    static func analyzeDeletedLines(in hunks: [DiffHunk], language: String?) -> [CodeNavigation.RowID: SyntaxHighlighter.Analysis] {
+        let highlighter = SyntaxHighlighter()
         var deletedLines: [CodeNavigation.RowID: SyntaxHighlighter.Analysis] = [:]
-        for (index, hunk) in document.diffHunks.enumerated() {
+        for (index, hunk) in hunks.enumerated() {
             let original = hunk.lines.enumerated().filter { $0.element.kind != .addition }
             guard original.contains(where: { $0.element.kind == .deletion }) else { continue }
             let analysis = highlighter.analyze(original.map(\.element.displayText).joined(separator: "\n"), language: language)
@@ -44,9 +51,7 @@ struct PreparedPreview: Sendable {
                     tokens: tokens, symbols: [])
             }
         }
-        self.deletedLines = deletedLines
-        json = document.kind == .json ? try? JSONTreeNode.parse(source) : nil
-        markdown = document.kind == .markdown ? try? AttributedString(markdown: source) : nil
+        return deletedLines
     }
 }
 
@@ -154,6 +159,31 @@ struct HUDSteeringQueue {
     }
 }
 
+enum ApprovalBlockNotice: Equatable {
+    case drifted(changedPaths: [String], addedPaths: [String], deletedPaths: [String])
+    case unreachable(detail: String)
+
+    var title: String {
+        switch self {
+        case .drifted: "File changed — Reload (⌘R)"
+        case .unreachable: "Host unreachable — Retry Approve"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case let .drifted(changed, added, deleted):
+            return [("Changed", changed), ("Added", added), ("Deleted", deleted)].compactMap { label, paths in
+                guard !paths.isEmpty else { return nil }
+                let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+                return "\(label) (\(paths.count)) · \(names.joined(separator: ", "))"
+            }.joined(separator: "\n")
+        case let .unreachable(detail):
+            return detail
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class HUDSession {
@@ -168,7 +198,24 @@ final class HUDSession {
     var candidates: [ExtractedCandidate] = []
     var candidateIndex = 0
     var queue = HUDSteeringQueue()
-    var review: ReviewContext?
+    var review: ReviewContext? {
+        didSet {
+            if oldValue?.reviewID != review?.reviewID {
+                cancelApprovalValidation()
+                approvalBlockNotice = nil
+                showDeltaOnly = review?.followUp?.defaultToDelta ?? true
+                resolvedAmbiguousAnchors = [:]
+            } else if showDeltaOnly, oldValue?.followUp != review?.followUp,
+                      let document, navigation?.hunks != effectiveDiffHunks(for: document) {
+                rebuildScopeNavigation(for: document)
+            }
+        }
+    }
+    var showDeltaOnly = true
+    var resolvedAmbiguousAnchors: [UUID: Int] = [:]
+    var isValidatingApproval = false
+    private(set) var isLoadingCandidate = false
+    var approvalBlockNotice: ApprovalBlockNotice?
     var navigation: CodeNavigation?
     var code: [NSAttributedString] = []
     var deletedCode: [CodeNavigation.RowID: NSAttributedString] = [:]
@@ -213,10 +260,12 @@ final class HUDSession {
     var onFirstSelectableReady: (@MainActor (String, String?) -> Void)?
 
     func markReviewExpired() {
+        cancelApprovalValidation()
         isReviewExpired = true
     }
 
     func parkReview() {
+        cancelApprovalValidation()
         guard let review else {
             close?()
             return
@@ -235,6 +284,78 @@ final class HUDSession {
     var document: LoadedDocument? {
         if case let .document(document) = phase { return document }
         return nil
+    }
+
+    var isFollowUpReview: Bool { review?.followUp != nil }
+
+    var activeDeltaHunks: [DiffHunk] {
+        guard let path = document?.resolvedPath else { return [] }
+        return review?.followUp?.deltaHunksByPath[path] ?? []
+    }
+
+    private var priorNotesForDocument: [PriorNoteResolution] {
+        guard let path = document?.resolvedPath else { return [] }
+        return review?.followUp?.priorNotesByPath[path] ?? []
+    }
+
+    var activePriorNotes: [PriorNoteResolution] {
+        priorNotesForDocument.map(resolvingPriorNote)
+    }
+
+    private func validAmbiguousStart(for resolution: PriorNoteResolution) -> Int? {
+        guard resolution.kind == .ambiguous,
+              let start = resolvedAmbiguousAnchors[resolution.id],
+              resolution.candidateStartLines.contains(start) else { return nil }
+        return start
+    }
+
+    private func resolvingPriorNote(_ resolution: PriorNoteResolution) -> PriorNoteResolution {
+        guard let start = validAmbiguousStart(for: resolution) else {
+            return resolution
+        }
+        var resolved = resolution
+        resolved.resolvedStartLine = start
+        if case let .lines(originalStart, originalEnd, _, _) = resolution.note.anchor {
+            resolved.resolvedEndLine = start + max(0, originalEnd - originalStart)
+        } else {
+            resolved.resolvedEndLine = start
+        }
+        return resolved
+    }
+
+    var unresolvedPriorNotes: [PriorNoteResolution] {
+        priorNotesForDocument.filter {
+            $0.kind == .deleted || ($0.kind == .ambiguous && validAmbiguousStart(for: $0) == nil)
+        }
+    }
+
+    var fileLevelPriorNotes: [PriorNoteResolution] {
+        priorNotesForDocument.filter {
+            if case .lines = $0.note.anchor { return false }
+            return true
+        }
+    }
+
+    func priorNotes(atNewLine line: Int) -> [PriorNoteResolution] {
+        priorNotesForDocument.compactMap { resolution in
+            let start: Int? = switch resolution.kind {
+            case .deleted: nil
+            case .ambiguous: validAmbiguousStart(for: resolution)
+            case .exact, .moved: resolution.resolvedStartLine
+            }
+            return start == line ? resolvingPriorNote(resolution) : nil
+        }
+    }
+
+    func candidateDeltaTag(for candidate: ExtractedCandidate) -> DeltaCandidateTag? {
+        review?.followUp?.candidateTags[candidate.resolvedPath]
+    }
+
+    func effectiveDiffHunks(for document: LoadedDocument) -> [DiffHunk] {
+        if let followUp = review?.followUp, showDeltaOnly {
+            return followUp.deltaHunksByPath[document.resolvedPath] ?? []
+        }
+        return document.diffHunks
     }
 
     var canPreview: Bool { document?.kind == .json && preview?.json != nil || document?.kind == .markdown }
@@ -263,11 +384,13 @@ final class HUDSession {
     }
 
     @ObservationIgnored private var preparation: Task<Void, Never>?
+    @ObservationIgnored private var approvalValidationTask: Task<Void, Never>?
     @ObservationIgnored private var awaitsFirstSelectable = false
     @ObservationIgnored var onSelect: (@Sendable (ExtractedCandidate) -> Void)?
     @ObservationIgnored var onSubmit: (@Sendable ([SteeringNote], Bool) -> Void)?
     @ObservationIgnored var onDismiss: (@Sendable () -> Void)?
     @ObservationIgnored var onCompleteReview: (@Sendable (ReviewDecision, [SteeringNote]) -> Void)?
+    @ObservationIgnored var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)?
     @ObservationIgnored var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     @ObservationIgnored var onBindNote: (@MainActor (UUID, String) -> Void)?
     @ObservationIgnored var onOpenSettings: (@MainActor () -> Void)?
@@ -434,11 +557,14 @@ final class HUDSession {
     }
 
     func load(_ message: String) {
+        cancelApprovalValidation()
         preparation?.cancel()
+        preparation = nil
         phase = .loading(message)
     }
 
     func empty(title: String, detail: String) {
+        isLoadingCandidate = false
         preparation?.cancel()
         candidates = []
         candidateIndex = 0
@@ -446,22 +572,39 @@ final class HUDSession {
     }
 
     func fail(_ message: String) {
+        isLoadingCandidate = false
         preparation?.cancel()
         phase = .error(message)
     }
 
     func present(_ document: LoadedDocument) {
+        isLoadingCandidate = false
+        cancelApprovalValidation()
+        if review == nil { approvalBlockNotice = nil }
         closeSearch()
         awaitsFirstSelectable = true
         prepareDocument(document, reloading: false)
     }
 
     func applyReloadedDocument(_ document: LoadedDocument) {
+        isLoadingCandidate = false
+        cancelApprovalValidation()
+        if case let .drifted(changed, _, _) = approvalBlockNotice {
+            let remaining = changed.filter { path in
+                path != document.resolvedPath && candidates.contains { $0.resolvedPath == path }
+            }
+            approvalBlockNotice = remaining.isEmpty
+                ? nil
+                : .drifted(changedPaths: remaining, addedPaths: [], deletedPaths: [])
+        } else {
+            approvalBlockNotice = nil
+        }
         prepareDocument(document, reloading: true)
     }
 
     private func prepareDocument(_ document: LoadedDocument, reloading: Bool) {
         preparation?.cancel()
+        preparation = nil
         let previous = reloading ? navigation : nil
         let previousLine = previous?.rows.first { $0.id == previous?.cursor }?.line
         phase = .document(document)
@@ -496,23 +639,35 @@ final class HUDSession {
 
         switch document.kind {
         case .code, .json, .markdown:
-            let showDiff = previous?.isDiff ?? (document.target.mode != .file && !document.diffHunks.isEmpty)
             let targetLine = previousLine?.newLineNumber ?? previousLine?.oldLineNumber ??
                 document.target.line ?? document.callouts.first?.startLine
-            if !reloading {
-                showsPreview = !showDiff && document.target.mode != .file && document.callouts.isEmpty &&
-                    (document.kind == .json || document.kind == .markdown)
-            }
+            let initialHunks = effectiveDiffHunks(for: document)
             preparation = Task { [weak self] in
-                let preview = await Task.detached(priority: .userInitiated) { PreparedPreview(document) }.value
+                let preview = await Task.detached(priority: .userInitiated) {
+                    PreparedPreview(document, hunks: initialHunks)
+                }.value
                 guard !Task.isCancelled, let self else { return }
+                self.preparation = nil
+                let hunks = self.effectiveDiffHunks(for: document)
+                let deltaScope = self.isFollowUpReview && self.showDeltaOnly
+                let showDiff = deltaScope ? !hunks.isEmpty :
+                    previous?.isDiff ?? (document.target.mode != .file && !hunks.isEmpty)
+                if deltaScope {
+                    self.showsPreview = false
+                } else if !reloading {
+                    self.showsPreview = !showDiff && document.target.mode != .file && document.callouts.isEmpty &&
+                        (preview.json != nil || preview.markdown != nil)
+                } else if self.showsPreview && preview.json == nil && preview.markdown == nil {
+                    self.showsPreview = false
+                }
                 self.preview = preview
-                if self.showsPreview && preview.json == nil && preview.markdown == nil { self.showsPreview = false }
                 self.code = preview.syntax.attributedLines()
-                self.deletedCode = preview.deletedLines.compactMapValues { $0.attributedLines().first }
+                let deletedLines = hunks == initialHunks ? preview.deletedLines :
+                    PreparedPreview.analyzeDeletedLines(in: hunks, language: document.language)
+                self.deletedCode = deletedLines.compactMapValues { $0.attributedLines().first }
                 let source = preview.syntax.code as NSString
                 var navigation = CodeNavigation(fileLines: preview.syntax.lines.map { source.substring(with: $0) },
-                                                hunks: document.diffHunks, showDiff: showDiff,
+                                                hunks: hunks, showDiff: showDiff,
                                                 targetLine: targetLine)
                 if reloading {
                     self.rebindReloadedNotes(in: &navigation, previous: previous)
@@ -525,11 +680,12 @@ final class HUDSession {
                 self.navigation = navigation
                 if self.isSearching { self.refreshSearch() }
                 self.scrollRequest += 1
-                if document.diffHunks.isEmpty {
-                    self.reportFirstSelectable("line_file_only",
-                        document.transportUsed == .rexTransport ? "Diff unavailable (file only)" : nil)
-                } else {
+                if navigation.isDiff {
                     self.reportFirstSelectable("hunk", nil)
+                } else {
+                    self.reportFirstSelectable("line_file_only",
+                        !deltaScope && hunks.isEmpty && document.transportUsed == .rexTransport
+                            ? "Diff unavailable (file only)" : nil)
                 }
             }
         case .image, .webURL, .binaryTooLarge, .binaryUnsupported:
@@ -540,8 +696,71 @@ final class HUDSession {
             deletedCode = [:]
             closeSearch()
             if case .image = document.kind { reportFirstSelectable("image", nil) }
-            if case .webURL = document.kind { reportFirstSelectable("web", nil) }
+            if case .webURL = document.kind {
+                if let snapshot = webSnapshot { recordSnapshot(snapshot.pngData) }
+                reportFirstSelectable("web", nil)
+            }
         }
+    }
+
+    func toggleDeltaScope() {
+        guard isFollowUpReview else { return }
+        showDeltaOnly.toggle()
+        if let document { rebuildScopeNavigation(for: document) }
+    }
+
+    func updateFollowUp(_ followUp: FollowUpReviewContext?) {
+        review?.followUp = followUp
+        if let notes = followUp?.priorNotesByPath.values.joined() {
+            let validByID = Dictionary(notes.map { ($0.id, Set($0.candidateStartLines)) }, uniquingKeysWith: { _, latest in latest })
+            resolvedAmbiguousAnchors = resolvedAmbiguousAnchors.filter { id, line in
+                validByID[id]?.contains(line) == true
+            }
+        }
+    }
+
+    private func rebuildScopeNavigation(for document: LoadedDocument) {
+        guard preparation == nil, let previous = navigation else { return }
+        let cursor = previous.rows.first { $0.id == previous.cursor }
+        let targetLine: Int?
+        if case let .fold(range) = cursor?.id {
+            targetLine = range.lowerBound
+        } else {
+            targetLine = cursor?.lineNumber ?? document.target.line
+        }
+        let hunks = effectiveDiffHunks(for: document)
+        var updated = CodeNavigation(fileLines: previous.fileLines, hunks: hunks,
+                                     showDiff: !hunks.isEmpty, targetLine: targetLine)
+        if hunks != previous.hunks {
+            deletedCode = PreparedPreview.analyzeDeletedLines(in: hunks, language: document.language)
+                .compactMapValues { $0.attributedLines().first }
+        }
+        rebindReloadedNotes(in: &updated, previous: previous)
+        navigation = updated
+        showsPreview = false
+        if isSearching { refreshSearch() }
+        scrollRequest += 1
+    }
+
+    func selectAmbiguousPriorAnchor(noteID: UUID, startLine: Int) {
+        guard let note = priorNotesForDocument.first(where: { $0.id == noteID && $0.kind == .ambiguous }),
+              note.candidateStartLines.contains(startLine) else { return }
+        resolvedAmbiguousAnchors[noteID] = startLine
+        jumpToLine(startLine)
+    }
+
+    func jumpToPriorNote(_ resolution: PriorNoteResolution) {
+        if let line = resolution.resolvedStartLine { jumpToLine(line) }
+    }
+
+    private func jumpToLine(_ line: Int) {
+        guard var navigation else { return }
+        expandFold(containing: line, in: &navigation)
+        guard let row = navigation.rows.first(where: { $0.line?.newLineNumber == line }) else { return }
+        navigation.select(row.id, extending: false)
+        self.navigation = navigation
+        showsPreview = false
+        scrollRequest += 1
     }
 
     private func reportFirstSelectable(_ kind: String, _ missingDiffLabel: String?) {
@@ -668,6 +887,7 @@ final class HUDSession {
         guard candidates.indices.contains(index), index != candidateIndex, let onSelect else { return }
         finishDraft()
         candidateIndex = index
+        isLoadingCandidate = true
         load("Loading \(candidateLabel(candidates[index]))…")
         onSelect(candidates[index])
     }
@@ -1012,9 +1232,42 @@ final class HUDSession {
         }
     }
 
+    var canApproveReview: Bool {
+        guard review?.actions.contains(.approve) == true, !isValidatingApproval,
+              onCompleteReview != nil, !isLoadingCandidate else { return false }
+        if case .error = phase { return false }
+        return true
+    }
+
     func approveReview() {
-        guard review?.actions.contains(.approve) == true else { return }
-        completeReview(.approved)
+        guard canApproveReview, let review else { return }
+        guard let validate = onValidateApprove else {
+            completeReview(.approved)
+            return
+        }
+        let reviewID = review.reviewID
+        isValidatingApproval = true
+        approvalBlockNotice = nil
+        approvalValidationTask = Task { @MainActor [weak self] in
+            let result = await validate(reviewID)
+            guard !Task.isCancelled, let self, self.review?.reviewID == reviewID else { return }
+            self.isValidatingApproval = false
+            self.approvalValidationTask = nil
+            switch result {
+            case .clean:
+                self.completeReview(.approved)
+            case let .drifted(changed, added, deleted):
+                self.approvalBlockNotice = .drifted(changedPaths: changed, addedPaths: added, deletedPaths: deleted)
+            case let .unreachable(detail):
+                self.approvalBlockNotice = .unreachable(detail: detail)
+            }
+        }
+    }
+
+    func cancelApprovalValidation() {
+        approvalValidationTask?.cancel()
+        approvalValidationTask = nil
+        isValidatingApproval = false
     }
 
     func requestChangesReview() {
@@ -1023,6 +1276,7 @@ final class HUDSession {
     }
 
     func dismissReview() {
+        cancelApprovalValidation()
         guard let completion = onCompleteReview else { return }
         onCompleteReview = nil
         queue = HUDSteeringQueue()
@@ -1031,6 +1285,7 @@ final class HUDSession {
     }
 
     private func completeReview(_ decision: ReviewDecision) {
+        cancelApprovalValidation()
         guard let completion = onCompleteReview else { return }
         onCompleteReview = nil
         let notes = queue.flush()
@@ -1124,6 +1379,7 @@ final class HUDSession {
         if let review, modifiers == [.command, .shift],
            event.charactersIgnoringModifiers?.lowercased() == "a" {
             guard review.actions.contains(.approve) else { return false }
+            guard canApproveReview else { return true }
             approveReview()
             return true
         }

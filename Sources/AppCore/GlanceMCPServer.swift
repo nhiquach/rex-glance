@@ -89,6 +89,18 @@ public struct GlanceMCPServer: Sendable {
         guard Set(arguments.keys).isSubset(of: Set(tool.properties.keys)) else {
             throw RPCError.invalid("Unexpected arguments for \(name).")
         }
+        let parentReviewID: UUID?
+        if let value = arguments["parent_review_id"] {
+            guard let value = value as? String else {
+                throw RPCError.invalid("parent_review_id must be a string.")
+            }
+            guard let id = UUID(uuidString: value.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw RPCError.invalid("parent_review_id must be a valid UUID.")
+            }
+            parentReviewID = id
+        } else {
+            parentReviewID = nil
+        }
         guard !arguments.values.contains(where: { $0 is NSNull }) else {
             throw RPCError.invalid("Omit optional arguments instead of passing null.")
         }
@@ -186,7 +198,7 @@ public struct GlanceMCPServer: Sendable {
             try targets.forEach(validateWebTarget)
             let review = ReviewRequest(
                 targets: targets, question: input.question, actions: actions, wait: input.wait ?? true,
-                timeoutSeconds: input.timeoutSeconds, idempotencyKey: idempotencyKey
+                timeoutSeconds: input.timeoutSeconds, idempotencyKey: idempotencyKey, parentReviewID: parentReviewID
             )
             request = IPCRequest(command: .review, review: review)
         case .reviewStatus:
@@ -329,6 +341,10 @@ public struct GlanceMCPServer: Sendable {
                 properties["wait"] = ["type": "boolean", "default": true]
                 properties["timeout_seconds"] = ["type": "number", "exclusiveMinimum": 0]
                 properties["idempotency_key"] = nonEmptyString
+                properties["parent_review_id"] = [
+                    "type": "string",
+                    "description": "Optional parent review UUID for a follow-up delta review ('Review the fix').",
+                ]
             case .reviewStatus:
                 return [
                     "review_id": nonEmptyString,

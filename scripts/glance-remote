@@ -127,7 +127,7 @@ def non_empty_idempotency_key(value):
 
 def parse_review_id(value):
     try:
-        return str(uuid.UUID(value))
+        return str(uuid.UUID(value.strip()))
     except ValueError as error:
         raise argparse.ArgumentTypeError("requires a valid review UUID") from error
 
@@ -171,6 +171,7 @@ def parse_review_status_arguments(argv):
     parser.add_argument("--wait", action="store_true", help="wait for a decision")
     parser.add_argument("--timeout", type=parse_timeout, metavar="SECONDS")
     parser.add_argument("--json", action="store_true", help="print the receipt as JSON")
+    parser.add_argument("--text", dest="json", action="store_false", help="print a human-readable receipt")
     parser.add_argument("--socket", metavar="PATH", help="override GLANCE_SOCKET")
     return "review_status", parser, parser.parse_args(argv)
 
@@ -226,6 +227,10 @@ def parse_arguments(argv):
                                  metavar="approve,request-changes")
             command.add_argument("--idempotency-key", type=non_empty_idempotency_key, metavar="KEY",
                                  help="reuse a receipt for repeat submissions with the same payload")
+            command.add_argument("--parent", type=parse_review_id, metavar="UUID",
+                                 help="request a follow-up delta review for the given review UUID")
+            command.add_argument("--text", dest="json", action="store_false",
+                                 help="print a human-readable review result")
             command.add_argument("--wait", action="store_true")
             command.add_argument("--timeout", type=parse_timeout, metavar="SECONDS")
 
@@ -400,6 +405,9 @@ def print_review_result(result, json_output=False, review_id=None):
         print(f"Review ID: {review_id}")
     if formatted_notes:
         print(formatted_notes)
+    manifest = result.get("reviewedManifest")
+    if manifest is not None:
+        print_reviewed_manifest(manifest)
     failed_crop_count = result.get("failedCropCount")
     if type(failed_crop_count) is int and failed_crop_count > 0:
         crops = "visual crop" if failed_crop_count == 1 else "visual crops"
@@ -409,6 +417,24 @@ def print_review_result(result, json_output=False, review_id=None):
             file=sys.stderr,
         )
     return code
+
+
+def print_reviewed_manifest(manifest):
+    if not isinstance(manifest, dict):
+        raise ProtocolError("Rex Glance returned an invalid reviewed manifest.")
+    paths = manifest.get("scopePaths")
+    artifacts = manifest.get("viewedArtifacts")
+    parent = manifest.get("parentReviewID")
+    if (not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+            or not isinstance(artifacts, list)
+            or not all(isinstance(artifact, dict) and isinstance(artifact.get("path"), str)
+                       for artifact in artifacts)
+            or (parent is not None and not isinstance(parent, str))):
+        raise ProtocolError("Rex Glance returned an invalid reviewed manifest.")
+    scope = set(paths)
+    viewed = {artifact["path"] for artifact in artifacts if artifact.get("viewed") is True}
+    suffix = f" (parent: {parent})" if parent else ""
+    print(f"Reviewed: {len(viewed & scope)}/{len(scope)} files{suffix}")
 
 
 def print_review_status(options, response):
@@ -486,8 +512,13 @@ def print_response(command, options, response, latency):
         print(f"{message or 'HUD summoned'} ({latency_ms:.2f} ms)")
     elif message is not None:
         print(message)
-    if command == "review" and ok and not options.json and response.get("reviewID"):
-        print(f"Review ID: {response['reviewID']}")
+    if command == "review" and ok and not options.json:
+        if response.get("reviewID"):
+            print(f"Review ID: {response['reviewID']}")
+        receipt = response.get("reviewReceipt")
+        result = receipt.get("result") if isinstance(receipt, dict) else None
+        if isinstance(result, dict) and result.get("reviewedManifest") is not None:
+            print_reviewed_manifest(result["reviewedManifest"])
     return 0 if ok else 1
 
 
@@ -508,6 +539,8 @@ def main(argv):
                 review["question"] = options.question
             if options.idempotency_key is not None:
                 review["idempotencyKey"] = options.idempotency_key
+            if options.parent is not None:
+                review["parentReviewID"] = options.parent.upper()
             if options.timeout is not None:
                 review["timeoutSeconds"] = options.timeout
             request["review"] = review

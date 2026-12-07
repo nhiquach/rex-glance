@@ -377,9 +377,13 @@ struct CodeRowPresentation {
 
     @ViewBuilder
     func rowNotes(_ row: CodeNavigation.Row, line: DiffLine, width: CGFloat, inset: CGFloat) -> some View {
+        let priorNotes = line.newLineNumber.map(session.priorNotes(atNewLine:)) ?? []
         let notes = notes(for: row, line: line)
-        if !notes.isEmpty || (session.composerRow == row.id && session.queue.draft != nil) {
+        if !priorNotes.isEmpty || !notes.isEmpty || (session.composerRow == row.id && session.queue.draft != nil) {
             VStack(alignment: .leading, spacing: 4) {
+                ForEach(priorNotes) { resolution in
+                    priorNoteCard(resolution)
+                }
                 ForEach(notes) { note in
                     InlineNoteBadge(note: note) { session.edit(note, row: row.id) }
                 }
@@ -392,6 +396,26 @@ struct CodeRowPresentation {
             .padding(.leading, inset)
             .padding(.vertical, 4)
         }
+    }
+
+    private func priorNoteCard(_ resolution: PriorNoteResolution) -> some View {
+        let title: String
+        if resolution.kind == .moved, case let .lines(start, _, _, _) = resolution.note.anchor {
+            title = "Prior note (moved from L\(start))"
+        } else {
+            title = "Prior note"
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: "clock.arrow.circlepath")
+                .fontWeight(.semibold)
+                .foregroundStyle(.secondary)
+            Text(verbatim: resolution.note.note)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11))
+        .padding(7)
+        .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
 
     func notes(for row: CodeNavigation.Row, line: DiffLine) -> [SteeringNote] {

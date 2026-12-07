@@ -21,7 +21,7 @@ public enum CLIArguments: Equatable {
       glance open [PATH[:LINE[:COL]]] [target options] [--json] [--no-launch]
       glance url  [PATH[:LINE[:COL]]] [target options]
       glance review [PATH[:LINE[:COL]]...] [target options] [review options]
-      glance review status <ID|--idempotency-key KEY> [--wait] [--timeout SECONDS] [--json] [--no-launch]
+      glance review status <ID|--idempotency-key KEY> [--wait] [--timeout SECONDS] [--json|--text] [--no-launch]
       glance inbox [next] [--json]
       glance skill [show|setup|remove]
       glance mcp
@@ -45,8 +45,9 @@ public enum CLIArguments: Equatable {
     Review options:
       --question TEXT  --actions approve,request-changes
       --idempotency-key KEY  Reuse a review when retrying the same request
+      --parent <review-id>  Request a follow-up delta review
       --wait  --timeout SECONDS (default 300 with --wait)
-      --json  --no-launch
+      --json  --text  --no-launch
 
     REX_BLOCK and PWD supply defaults for --block and --pwd.
     Omit PATH to inspect the focused Rex pane. Use -- before a path starting with '-'.
@@ -101,6 +102,9 @@ public enum CLIArguments: Equatable {
                 case "--json" where command != "url":
                     json = true
                     continue
+                case "--text" where isReview:
+                    json = false
+                    continue
                 case "--no-launch" where command == "open" || isReview:
                     launch = false
                     continue
@@ -115,6 +119,12 @@ public enum CLIArguments: Equatable {
                     continue
                 case "--idempotency-key" where isReview:
                     review.idempotencyKey = try parseIdempotencyKey(from: &options)
+                    continue
+                case "--parent" where isReview:
+                    review.parentReviewID = try parseParentReviewID(optionValue(option, from: &options))
+                    continue
+                case let flag where isReview && flag.hasPrefix("--parent="):
+                    review.parentReviewID = try parseParentReviewID(String(flag.dropFirst("--parent=".count)))
                     continue
                 case "--callout" where command == "open" || isReview:
                     callouts.append(try parseCallout(optionValue(option, from: &options)))
@@ -234,6 +244,7 @@ public enum CLIArguments: Equatable {
             case "-h", "--help": return .help
             case "--wait": wait = true
             case "--json": json = true
+            case "--text": json = false
             case "--no-launch": launch = false
             case "--timeout":
                 timeoutSeconds = try parseTimeout(optionValue(option, from: &options))
@@ -261,6 +272,15 @@ public enum CLIArguments: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw UsageError(message: "Missing value for --idempotency-key.") }
         return key
+    }
+
+    private static func parseParentReviewID(_ value: String) throws -> UUID {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw UsageError(message: "Missing value for --parent.") }
+        guard let id = UUID(uuidString: trimmed) else {
+            throw UsageError(message: "--parent requires a valid review UUID.")
+        }
+        return id
     }
 
     private static func parseTimeout(_ value: String) throws -> Double {
