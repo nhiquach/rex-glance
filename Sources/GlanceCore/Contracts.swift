@@ -160,6 +160,7 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
     public var wait: Bool
     public var timeoutSeconds: Double?
     public var idempotencyKey: String?
+    public var parentReviewID: UUID?
 
     public init(
         reviewID: UUID = UUID(),
@@ -168,7 +169,8 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
         actions: [ReviewAction] = [.approve, .requestChanges],
         wait: Bool = true,
         timeoutSeconds: Double? = nil,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        parentReviewID: UUID? = nil
     ) {
         self.reviewID = reviewID
         self.targets = targets
@@ -177,7 +179,129 @@ public struct ReviewRequest: Codable, Sendable, Equatable {
         self.wait = wait
         self.timeoutSeconds = timeoutSeconds
         self.idempotencyKey = idempotencyKey
+        self.parentReviewID = parentReviewID
     }
+}
+
+public struct ArtifactSnapshotDigest: Codable, Sendable, Equatable {
+    public var host: String
+    public var worktree: String?
+    public var base: String?
+    public var path: String
+    public var diffSide: String?
+    public var contentDigest: String?
+    public var diffDigest: String?
+    public var frameDigest: String?
+    public var viewed: Bool
+
+    public init(
+        host: String,
+        worktree: String? = nil,
+        base: String? = nil,
+        path: String,
+        diffSide: String? = nil,
+        contentDigest: String? = nil,
+        diffDigest: String? = nil,
+        frameDigest: String? = nil,
+        viewed: Bool = true
+    ) {
+        self.host = host
+        self.worktree = worktree
+        self.base = base
+        self.path = path
+        self.diffSide = diffSide
+        self.contentDigest = contentDigest
+        self.diffDigest = diffDigest
+        self.frameDigest = frameDigest
+        self.viewed = viewed
+    }
+}
+
+public struct ReviewedManifest: Codable, Sendable, Equatable {
+    public var parentReviewID: UUID?
+    public var capturedAt: Date
+    public var viewedArtifacts: [ArtifactSnapshotDigest]
+    public var scopePaths: [String]
+
+    public init(
+        parentReviewID: UUID? = nil,
+        capturedAt: Date = Date(),
+        viewedArtifacts: [ArtifactSnapshotDigest] = [],
+        scopePaths: [String] = []
+    ) {
+        self.parentReviewID = parentReviewID
+        self.capturedAt = capturedAt
+        self.viewedArtifacts = viewedArtifacts
+        self.scopePaths = scopePaths
+    }
+}
+
+public enum PriorAnchorMatchKind: String, Codable, Sendable, Equatable {
+    case exact
+    case moved
+    case ambiguous
+    case deleted
+}
+
+public struct PriorNoteResolution: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID { note.id }
+    public var note: SteeringNote
+    public var originalAnchorLines: [String]
+    public var kind: PriorAnchorMatchKind
+    public var resolvedStartLine: Int?
+    public var resolvedEndLine: Int?
+    public var candidateStartLines: [Int]
+
+    public init(
+        note: SteeringNote,
+        originalAnchorLines: [String] = [],
+        kind: PriorAnchorMatchKind,
+        resolvedStartLine: Int? = nil,
+        resolvedEndLine: Int? = nil,
+        candidateStartLines: [Int] = []
+    ) {
+        self.note = note
+        self.originalAnchorLines = originalAnchorLines
+        self.kind = kind
+        self.resolvedStartLine = resolvedStartLine
+        self.resolvedEndLine = resolvedEndLine
+        self.candidateStartLines = candidateStartLines
+    }
+}
+
+public enum DeltaCandidateTag: String, Codable, Sendable, Equatable {
+    case requestedFix = "requested_fix"
+    case incidentalEdit = "incidental_edit"
+    case newFile = "new_file"
+    case unchangedSinceParent = "unchanged_since_parent"
+}
+
+public struct FollowUpReviewContext: Sendable, Equatable {
+    public var parentReviewID: UUID
+    public var deltaHunksByPath: [String: [DiffHunk]]
+    public var priorNotesByPath: [String: [PriorNoteResolution]]
+    public var candidateTags: [String: DeltaCandidateTag]
+    public var defaultToDelta: Bool
+
+    public init(
+        parentReviewID: UUID,
+        deltaHunksByPath: [String: [DiffHunk]] = [:],
+        priorNotesByPath: [String: [PriorNoteResolution]] = [:],
+        candidateTags: [String: DeltaCandidateTag] = [:],
+        defaultToDelta: Bool = true
+    ) {
+        self.parentReviewID = parentReviewID
+        self.deltaHunksByPath = deltaHunksByPath
+        self.priorNotesByPath = priorNotesByPath
+        self.candidateTags = candidateTags
+        self.defaultToDelta = defaultToDelta
+    }
+}
+
+public enum ApprovalValidationResult: Sendable, Equatable {
+    case clean
+    case drifted(changedPaths: [String], addedPaths: [String], deletedPaths: [String])
+    case unreachable(detail: String)
 }
 
 public enum ReviewReceiptState: String, Codable, Sendable, Equatable {
@@ -368,6 +492,7 @@ public struct ReviewResult: Codable, Sendable, Equatable {
     public var formattedNotes: String
     public var deliveryOutcome: DeliveryOutcome?
     public var failedCropCount: Int?
+    public var reviewedManifest: ReviewedManifest?
 
     public init(
         reviewID: UUID,
@@ -375,7 +500,8 @@ public struct ReviewResult: Codable, Sendable, Equatable {
         notes: [SteeringNote] = [],
         formattedNotes: String = "",
         deliveryOutcome: DeliveryOutcome? = nil,
-        failedCropCount: Int? = nil
+        failedCropCount: Int? = nil,
+        reviewedManifest: ReviewedManifest? = nil
     ) {
         self.reviewID = reviewID
         self.decision = decision
@@ -383,6 +509,7 @@ public struct ReviewResult: Codable, Sendable, Equatable {
         self.formattedNotes = formattedNotes
         self.deliveryOutcome = deliveryOutcome
         self.failedCropCount = failedCropCount
+        self.reviewedManifest = reviewedManifest
     }
 }
 
@@ -393,6 +520,8 @@ public struct ReviewContext: Sendable, Equatable {
     public var deadlineAt: Date?
     public var originLabel: String?
     public var canJumpToOrigin: Bool
+    public var parentReviewID: UUID?
+    public var followUp: FollowUpReviewContext?
 
     public init(
         reviewID: UUID,
@@ -400,7 +529,9 @@ public struct ReviewContext: Sendable, Equatable {
         actions: [ReviewAction] = [.approve, .requestChanges],
         deadlineAt: Date? = nil,
         originLabel: String? = nil,
-        canJumpToOrigin: Bool = false
+        canJumpToOrigin: Bool = false,
+        parentReviewID: UUID? = nil,
+        followUp: FollowUpReviewContext? = nil
     ) {
         self.reviewID = reviewID
         self.question = question
@@ -408,6 +539,8 @@ public struct ReviewContext: Sendable, Equatable {
         self.deadlineAt = deadlineAt
         self.originLabel = originLabel
         self.canJumpToOrigin = canJumpToOrigin
+        self.parentReviewID = parentReviewID
+        self.followUp = followUp
     }
 }
 
@@ -993,6 +1126,7 @@ public protocol HUDPresenting: AnyObject {
     var onReloadDocument: (@MainActor () -> Void)? { get set }
     var onCopyRecoverablePayload: (@MainActor (String) -> Void)? { get set }
     var onFirstSelectableReady: (@MainActor (String, String?) -> Void)? { get set }
+    var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? { get set }
     func applyAppearance(_ appearance: HUDAppearanceSettings)
     func showLoading(message: String, anchorFrame: CGRect?)
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
@@ -1021,6 +1155,7 @@ public protocol HUDPresenting: AnyObject {
     func updateInboxItems(_ items: [InboxItem], activeID: UUID?)
     func updateDeliveryNotice(_ outcome: DeliveryOutcome?)
     func updateReloadResult(_ document: LoadedDocument)
+    func updateFollowUpContext(_ followUp: FollowUpReviewContext?, for reviewID: UUID)
     func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot?
     func restoreParkedDraft(_ draft: ParkedDraftSnapshot, for reviewID: UUID)
     func restoreParkedDraft(_ draft: ParkedDraftSnapshot, snapshots: [String: Data], for reviewID: UUID)
@@ -1078,6 +1213,11 @@ public extension HUDPresenting {
         set {}
     }
 
+    var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? {
+        get { nil }
+        set {}
+    }
+
     func applyAppearance(_ appearance: HUDAppearanceSettings) {}
 
     @discardableResult
@@ -1096,6 +1236,8 @@ public extension HUDPresenting {
     func updateDeliveryNotice(_ outcome: DeliveryOutcome?) {}
 
     func updateReloadResult(_ document: LoadedDocument) {}
+
+    func updateFollowUpContext(_ followUp: FollowUpReviewContext?, for reviewID: UUID) {}
 
     func exportParkedDraft(for reviewID: UUID) -> ParkedDraftSnapshot? { nil }
 

@@ -77,6 +77,9 @@ struct GlanceTestsMain {
         SearchSwitcherTests.register(runner)
         JournalReceiptTests.register(runner)
         ReceiptClientTests.register(runner)
+        DeltaReviewTests.register(runner)
+        DeltaHUDTests.register(runner)
+        DeltaClientTests.register(runner)
         let code = await runner.run(filter: filter)
         exit(code)
     }
