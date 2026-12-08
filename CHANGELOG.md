@@ -5,6 +5,27 @@ All notable changes to **Rex Glance** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0-beta.1] - 2026-12-08
+
+Major multi-sprint release (Sprints 6–10) delivering the full multi-agent review workflow across Mac and remote Rex devboxes.
+
+### Added
+- **Word-Level Split Diff & Web DOM Grounding:**
+  - Side-by-side Split Diff (`S`) with word-level inline highlights, per-pane horizontal scroll and drag selection, and `(old)`/`(new)` side anchors.
+  - Isolated-world `WKWebView` DOM element grounding (shadow-DOM and occlusion-aware selectors appended to visual steering notes alongside pixel coordinates and annotated crops).
+- **Parkable Review Inbox, Origin Jump & In-Review Navigation:**
+  - Park reviews mid-draft (`Esc`, `⌘G`, or inbox switch) preserving drafts, queued notes, cursors, and web snapshots; explicitly dismiss with `⇧Esc` / Dismiss.
+  - Round-robin Review Inbox popover + sequential `Next` traversal, plus explicit delivery outcome reporting (RPC, named Rex block, clipboard fallback with recovery banner, remote crop upload failure).
+  - Jump back to the originating local or remote Rex pane (`⌘J`), cancellable reload (`⌘R`) flagging displaced anchors, `/` & `⌘F` in-review search across folded lines, `⌘K` Quick Switcher (pending reviews, candidates, Tree-sitter symbols), and summon telemetry.
+- **Transactional Review Journal & Durable Receipts:**
+  - Atomic disk-backed review journal (`~/Library/Application Support/RexGlance/review-journal.json`) with `--idempotency-key` deduplication & payload conflict detection, `glance review status` / `glance-remote review status` / MCP `glance_review_status`, and restart recovery preserving deadlines, drafts, and web snapshots.
+- **"Review the Fix" Delta Reviews & Pre-Approval Drift Checks:**
+  - Second-pass `--parent <review-id>` (and MCP `parent_review_id`) opens changed hunks beside prior-round notes with a **Delta / Full Scope** toggle, `Fix` / `Incidental` / `New` / `Same` candidate badges, and an ambiguity line picker for duplicate/moved/deleted anchors.
+  - Returns a `reviewedManifest` (`host`, `worktree`, `base`, `path`, `diffSide`, SHA-256 content/diff/frame digests) distinguishing viewed artifacts from full scope.
+  - Revalidates in-scope code gates at Approve (including unopened files, tracked deletions, and `--base` branch additions/deletions); blocks on drift with `"File changed — Reload (⌘R)"` and preserves drafts on unreachable hosts.
+- **Origin-Aware Remote Dev-Server `-L` Forwarding:**
+  - Opening or reviewing an explicitly remote loopback URL (e.g. `http://localhost:3000` on a remote Rex host) automatically allocates and owns a Mac loopback `-L` forward via `rex -S <host> forward open`, isolates WebKit cookies per origin, shows a visible remote host badge, keeps notes/crops bound to the remote origin, blocks Mac-local port escapes, supports one-click **Reconnect Forward**, and cleans up owned forwards on close/expiry/shutdown.
+
 ## [0.3.0-beta.2] - 2026-12-07
 
 ### Added
