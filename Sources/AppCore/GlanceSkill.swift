@@ -25,6 +25,7 @@ public enum GlanceSkill {
     - Focus attention with repeatable `--callout 'Sources/Parser.swift:42-48:warn:Check the fallback'` or `--callout '12:question:Is this label clear?'`. Use the path prefix to apply a callout to one file in a multi-file review.
     - Preview a before/after pair with `glance open --compare before.png after.png`, or use the same pair with `glance review --wait --json`.
     - From a remote Linux/macOS host with a forwarded socket (`./scripts/glance-tunnel.sh <host> --install-remote` on Mac, `export GLANCE_SERVER=<host>` on the remote host), run `glance-remote open src/app.ts`, `glance-remote review --base main --question "Ready to merge?" --wait --json`, or `glance-remote inbox`.
+    - For origin-aware remote dev-server previews, run `glance-remote open http://localhost:3000` or `glance-remote review http://localhost:3000 --wait` on the remote host. Glance manages a Mac loopback SSH `-L` forward per (host, port), displays a remote host badge, keeps notes and crops tied to the originating remote host, and cleans up forwards automatically.
     - Inspect waiting agents with `glance inbox --json`. Open the next item with `glance inbox next`.
     - To use MCP, configure the client to launch `glance mcp` over stdio. It exposes `glance_show_preview` and `glance_request_review` (both accepting optional `base` and `pwd` arguments), plus `glance_inbox_list`.
     - Pass `idempotency_key` to `glance_request_review` for retries. Use `glance_review_status` with `review_id` or `idempotency_key` to retrieve the receipt.

@@ -6,11 +6,13 @@ import RemoteTransport
 enum AppWiring {
     @MainActor
     static func makeCoordinator() -> AppCoordinator {
-        AppCoordinator(
-            source: TransportRouter(),
+        let forwardManager = RemoteForwardManager()
+        return AppCoordinator(
+            source: TransportRouter(forwardManager: forwardManager),
             hud: HUDWindowController(),
             injector: SteeringInjector(),
             journal: ReviewJournal(directory: GlanceConstants.applicationSupportDirectory),
+            forwardManager: forwardManager,
             enrichNotes: { notes, document, target in
                 await CropUploader.attachCrops(to: notes, imageData: document.binaryData, target: target)
             }

@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusUpdates: Task<Void, Never>?
     private var socketScanTask: Task<Void, Never>?
     private var cachedSocketNames: [String] = []
+    private var cachedForwardLabels: [String] = []
     private var statusItem: NSStatusItem?
     private var socketError: String?
 
@@ -111,16 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inbox.isEnabled = true
         menu.addItem(inbox)
 
-        refreshCachedSockets()
-        let sockets = cachedSocketNames
-        let cache = disabled("Active Transport Cache — \(sockets.count) SSH")
-        if !sockets.isEmpty {
-            let submenu = NSMenu()
-            for socket in sockets { submenu.addItem(disabled(socket)) }
-            cache.submenu = submenu
-            cache.isEnabled = true
-        }
+        let cache = disabled("")
+        updateTransportCacheItem(cache)
         menu.addItem(cache)
+        refreshCachedSockets(updating: cache)
 
         let recents = disabled("Recent Inspected Targets")
         if !coordinator.recentTargets.isEmpty {
@@ -149,12 +144,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsController.updateHotkeyStatus(error: hotkeyError)
     }
 
-    private func refreshCachedSockets() {
+    private func updateTransportCacheItem(_ item: NSMenuItem) {
+        let sockets = cachedSocketNames
+        let forwards = cachedForwardLabels
+        var title = "Active Transport Cache — \(sockets.count) SSH"
+        if !forwards.isEmpty {
+            let label = forwards.count == 1 ? "web forward" : "web forwards"
+            title += " · \(forwards.count) \(label)"
+        }
+        item.title = title
+        let labels = sockets + forwards
+        if labels.isEmpty {
+            item.submenu = nil
+            item.isEnabled = false
+        } else {
+            let submenu = NSMenu()
+            for label in labels { submenu.addItem(disabled(label)) }
+            item.submenu = submenu
+            item.isEnabled = true
+        }
+    }
+
+    private func refreshCachedSockets(updating item: NSMenuItem? = nil) {
         socketScanTask?.cancel()
-        socketScanTask = Task { [weak self] in
-            let names = await SSHControlMasterAdapter.loadControlSocketNames()
+        socketScanTask = Task { [weak self, coordinator, weak item] in
+            async let sockets = SSHControlMasterAdapter.loadControlSocketNames()
+            async let forwards = coordinator.activeForwardLabels()
+            let (names, labels) = await (sockets, forwards)
             guard !Task.isCancelled, let self else { return }
+            guard names != cachedSocketNames || labels != cachedForwardLabels else { return }
             self.cachedSocketNames = names
+            self.cachedForwardLabels = labels
+            if let item { updateTransportCacheItem(item) }
         }
     }
 

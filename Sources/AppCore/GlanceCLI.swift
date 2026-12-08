@@ -4,6 +4,10 @@ import GlanceCore
 
 public enum GlanceCLI {
     public static func run(_ arguments: [String]) -> Int32 {
+        run(arguments, socketPath: GlanceConstants.socketPath)
+    }
+
+    static func run(_ arguments: [String], socketPath: String) -> Int32 {
         do {
             let command: CLIArguments
             if arguments == ["status", "--text"] {
@@ -14,7 +18,7 @@ public enum GlanceCLI {
             switch command {
             case .help:
                 print(CLIArguments.helpText)
-                print("\nStatus options\n  --text  Show human-readable status, summon timings, and the last delivery.")
+                print("\nStatus options\n  --text  Show human-readable status, web forwards, summon timings, and the last delivery.")
             case .skill(let action):
                 try GlanceSkill.run(action)
             case .mcp:
@@ -22,15 +26,15 @@ public enum GlanceCLI {
             case .url(let target):
                 print(GlanceURLParser.encode(target).absoluteString)
             case let .review(review, json, launch):
-                return try execute(IPCRequest(command: .review, review: review), json: json, launch: launch)
+                return try execute(IPCRequest(command: .review, review: review), json: json, launch: launch, socketPath: socketPath)
             case let .reviewStatus(reviewID, idempotencyKey, wait, timeoutSeconds, json, launch):
                 let request = IPCRequest(
                     command: .reviewStatus, reviewID: reviewID, idempotencyKey: idempotencyKey,
                     wait: wait, timeoutSeconds: timeoutSeconds
                 )
-                return try execute(request, json: json, launch: launch)
+                return try execute(request, json: json, launch: launch, socketPath: socketPath)
             case let .request(command, target, json, launch):
-                return try execute(IPCRequest(command: command, target: target), json: json, launch: launch)
+                return try execute(IPCRequest(command: command, target: target), json: json, launch: launch, socketPath: socketPath)
             }
             return 0
         } catch let error as CLIArguments.UsageError {
@@ -42,10 +46,10 @@ public enum GlanceCLI {
         }
     }
 
-    private static func execute(_ request: IPCRequest, json: Bool, launch: Bool) throws -> Int32 {
+    private static func execute(_ request: IPCRequest, json: Bool, launch: Bool, socketPath: String) throws -> Int32 {
         var request = request
         request.sentAtEpochMs = Date().timeIntervalSince1970 * 1_000
-        let (response, roundTripMs) = try send(request, launch: launch)
+        let (response, roundTripMs) = try send(request, launch: launch, socketPath: socketPath)
         if request.command == .reviewStatus {
             return try printReviewStatus(response, json: json)
         }
@@ -155,6 +159,10 @@ public enum GlanceCLI {
             if let label = metrics.missingDiffLabel { print("Missing diff — \(label)") }
         }
         if let outcome = response.lastDelivery { print("Last delivery — \(outcome.summary)") }
+        if let forwards = response.activeForwards, !forwards.isEmpty {
+            print("Web forwards (\(forwards.count)):")
+            for label in forwards { print("  - \(label)") }
+        }
     }
 
     private static func printJSON(_ value: some Encodable) throws {

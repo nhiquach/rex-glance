@@ -16,6 +16,8 @@ public final class AppCoordinator {
     private let enrichNotes: @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote]
     private var fetchTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var openForwardOwnerID: UUID?
     private var followUpTask: Task<Void, Never>?
     private var jumpTask: Task<Void, Never>?
     private var summonStart: DispatchTime?
@@ -221,6 +223,7 @@ public final class AppCoordinator {
             await self?.validateApproval(for: reviewID) ?? .clean
         }
         hud.onReloadDocument = { [weak self] in self?.reloadDocument() }
+        hud.onReconnectWebForward = { [weak self] in self?.reconnectWebForward() }
         hud.onCopyRecoverablePayload = { payload in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(payload, forType: .string)
@@ -279,12 +282,14 @@ public final class AppCoordinator {
         case .ping:
             return .init(ok: true, message: "pong", latencyMs: Self.elapsed(since: start))
         case .status:
+            let forwards = await activeForwardLabels()
             return .init(
                 ok: true,
                 message: "Ready — hud.sock active",
                 latencyMs: Self.elapsed(since: start),
                 recentTargets: recentTargets.map(Self.targetLabel),
-                lastDelivery: lastDeliveryOutcome, summonMetrics: lastSummonMetrics
+                lastDelivery: lastDeliveryOutcome, summonMetrics: lastSummonMetrics,
+                activeForwards: forwards.isEmpty ? nil : forwards
             )
         case .close:
             close()
@@ -510,6 +515,10 @@ public final class AppCoordinator {
     public func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        if let forwardManager {
+            forwardManager.terminateAllImmediately()
+            Task { await forwardManager.shutdownAll() }
+        }
         if journal.directory != nil {
             if let review = activeReview {
                 persistPendingBaseline(for: review)
@@ -546,11 +555,25 @@ public final class AppCoordinator {
         onInboxChange?(inbox.count)
     }
 
+    private func releaseForward(ownerID: UUID) {
+        guard let forwardManager else { return }
+        Task { await forwardManager.release(ownerID: ownerID) }
+    }
+
+    private func releaseOpenForward() {
+        guard let ownerID = openForwardOwnerID else { return }
+        openForwardOwnerID = nil
+        releaseForward(ownerID: ownerID)
+    }
+
     private func resetPresentation() {
         fetchTask?.cancel()
         fetchTask = nil
         reloadTask?.cancel()
         reloadTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        releaseOpenForward()
         followUpTask?.cancel()
         followUpTask = nil
         jumpTask?.cancel()
@@ -635,6 +658,7 @@ public final class AppCoordinator {
     }
 
     private func finishInboxItem(_ id: UUID, response: IPCResponse? = nil) {
+        releaseForward(ownerID: id)
         inbox.remove(id: id)
         parkedReviews.removeValue(forKey: id)
         restoredDrafts.removeValue(forKey: id)
@@ -658,6 +682,7 @@ public final class AppCoordinator {
         hud.markReviewExpired(id)
         let response = reviewResponse(id, decision: .timedOut)
         if hud.hasParkedState(for: id) || response.reviewReceipt?.hasParkedDraft == true {
+            releaseForward(ownerID: id)
             inbox.update(id: id) {
                 $0.isExpired = true
                 $0.status = "expired"
@@ -735,8 +760,20 @@ public final class AppCoordinator {
         }
         guard let review = activeReview else { return }
         if let preview = parked?.presentation {
-            present(preview.document, target: preview.target, frame: frame, session: session, reviewIndex: preview.candidateIndex)
-            if preview.candidateIndex == review.index && preview.target == review.target { return }
+            if case let .webURL(url) = preview.document.kind, forwardManager != nil,
+               WebURLAdapter.requiresRemoteForward(url: url, target: preview.target) {
+                if pendingReviews[request.reviewID] != nil {
+                    currentPresentation = preview
+                } else {
+                    var expiredDoc = preview.document
+                    expiredDoc.webOrigin = nil
+                    present(expiredDoc, target: preview.target, frame: frame, session: session, reviewIndex: preview.candidateIndex)
+                    if preview.candidateIndex == review.index && preview.target == review.target { return }
+                }
+            } else {
+                present(preview.document, target: preview.target, frame: frame, session: session, reviewIndex: preview.candidateIndex)
+                if preview.candidateIndex == review.index && preview.target == review.target { return }
+            }
         }
         fetch(review.target, frame: frame, reviewIndex: review.index,
               candidates: parked?.presentation?.document.candidates ?? [])
@@ -796,6 +833,8 @@ public final class AppCoordinator {
         fetchTask?.cancel()
         reloadTask?.cancel()
         reloadTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         activeReview?.target = target
         activeReview?.index = reviewIndex
         let session = self.session
@@ -805,7 +844,17 @@ public final class AppCoordinator {
             do {
                 var document = try await source.fetch(target: fetchTarget)
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
-                self.fetchTask = nil
+                if case let .webURL(url) = document.kind,
+                   let lease = self.forwardLease(for: url, target: target) {
+                    // The loading HUD has no dismissal callback until the first document is presented.
+                    let monitor = self.activeReview == nil ? self.watchOpenForwardStartup(session: session) : nil
+                    defer { monitor?.cancel() }
+                    document.webOrigin = try await lease.manager.acquire(for: url, target: target, ownerID: lease.ownerID)
+                    guard !Task.isCancelled, self.session == session, self.hud.isVisible else {
+                        self.releaseStaleOpenForward(lease.ownerID, session: session)
+                        return
+                    }
+                }
                 if target.diffBaseRef != nil, self.activeReview?.baselineBranchPaths == nil {
                     self.activeReview?.baselineBranchPaths = Self.branchPaths(in: document)
                     self.activeReview?.includeInScope(document.candidates.map(\.resolvedPath))
@@ -831,6 +880,7 @@ public final class AppCoordinator {
                     await self.captureInitialScopeBaselines(primary: document, target: target, session: session)
                     guard !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
                 }
+                self.fetchTask = nil
                 self.present(document, target: target, frame: frame, session: session, reviewIndex: reviewIndex)
             } catch {
                 guard let self, !Task.isCancelled, self.session == session, self.hud.isVisible else { return }
@@ -1009,6 +1059,9 @@ public final class AppCoordinator {
                         self.fetchTask = nil
                         self.reloadTask?.cancel()
                         self.reloadTask = nil
+                        self.reconnectTask?.cancel()
+                        self.reconnectTask = nil
+                        self.releaseOpenForward()
                     }
                 }
             )
@@ -1603,9 +1656,76 @@ public final class AppCoordinator {
             detail.contains("does not exist") || detail.contains("file is missing") || detail.contains("missing file")
     }
 
+    private func forwardLease(
+        for url: URL, target: GlanceTarget
+    ) -> (manager: RemoteForwardManager, ownerID: UUID)? {
+        guard WebURLAdapter.requiresRemoteForward(url: url, target: target), let forwardManager else { return nil }
+        if let id = activeReview?.request.reviewID {
+            guard pendingReviews[id] != nil else { return nil }
+            return (forwardManager, id)
+        }
+        let id = openForwardOwnerID ?? UUID()
+        openForwardOwnerID = id
+        return (forwardManager, id)
+    }
+
+    private func watchOpenForwardStartup(session: UUID) -> Task<Void, Never> {
+        Task { [weak self] in
+            while !Task.isCancelled, let self, self.session == session {
+                guard hud.isVisible else {
+                    resetPresentation()
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+    }
+
+    private func releaseStaleOpenForward(_ ownerID: UUID, session: UUID) {
+        // Candidate changes in a visible presentation keep using the same lease owner.
+        if self.session == session, !hud.isVisible, openForwardOwnerID == ownerID {
+            releaseOpenForward()
+        }
+        // A session change releases the old owner in resetPresentation().
+    }
+
+    private func reconnectWebForward() {
+        guard let presentation = currentPresentation, case let .webURL(url) = presentation.document.kind,
+              hud.isVisible, fetchTask == nil, let lease = forwardLease(for: url, target: presentation.target) else { return }
+        reloadTask?.cancel()
+        reloadTask = nil
+        reconnectTask?.cancel()
+        let session = self.session
+        reconnectTask = Task { [weak self] in
+            do {
+                let origin = try await lease.manager.reconnect(for: url, target: presentation.target, ownerID: lease.ownerID)
+                guard let self else { return }
+                guard !Task.isCancelled, self.session == session, hud.isVisible else {
+                    releaseStaleOpenForward(lease.ownerID, session: session)
+                    return
+                }
+                reconnectTask = nil
+                var updated = presentation
+                updated.document.webOrigin = origin
+                currentPresentation = updated
+                if var snapshot = inspectedImages[updated.key] {
+                    snapshot.0.webOrigin = origin
+                    inspectedImages[updated.key] = snapshot
+                }
+                hud.updateReloadResult(updated.document)
+            } catch {
+                guard let self, !Task.isCancelled, self.session == session, hud.isVisible else { return }
+                reconnectTask = nil
+                hud.showError(error.localizedDescription, anchorFrame: nil)
+            }
+        }
+    }
+
     private func reloadDocument() {
         guard let presentation = currentPresentation, fetchTask == nil, hud.isVisible else { return }
         reloadTask?.cancel()
+        reconnectTask?.cancel()
+        reconnectTask = nil
         followUpTask?.cancel()
         activeReview?.target = presentation.target
         activeReview?.index = presentation.candidateIndex
@@ -1634,6 +1754,13 @@ public final class AppCoordinator {
                     document = try await source.fetch(target: target)
                 }
                 guard !Task.isCancelled, self.session == session, hud.isVisible else { return }
+                if case let .webURL(url) = document.kind, let lease = forwardLease(for: url, target: target) {
+                    document.webOrigin = try await lease.manager.acquire(for: url, target: target, ownerID: lease.ownerID)
+                    guard !Task.isCancelled, self.session == session, hud.isVisible else {
+                        releaseStaleOpenForward(lease.ownerID, session: session)
+                        return
+                    }
+                }
                 reloadTask = nil
                 if let branchPaths, var review = activeReview {
                     review.baselineBranchPaths = branchPaths
@@ -1773,6 +1900,7 @@ public final class AppCoordinator {
         let presentation = (isStillActive ? currentPresentation : parked?.presentation) ?? fallbackPresentation
         let images = isStillActive ? inspectedImages : (parked?.images ?? [:])
         let noteKeys = isStillActive ? noteImageKeys : (parked?.noteKeys ?? [:])
+        releaseForward(ownerID: id)
         inbox.remove(id: id)
         hud.clearParkedState(for: id)
         if isStillActive {

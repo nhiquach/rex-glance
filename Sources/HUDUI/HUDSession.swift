@@ -238,6 +238,8 @@ final class HUDSession {
     }
     private(set) var switcherSelectionIndex = 0
     var zoom: CGFloat = 1
+    var webReconnectGeneration = 0
+    var webLastDisplayURL: URL?
     var imageCompareMode: ImageCompareMode = .afterOnly
     private var storedSwipePosition: CGFloat = 0.5
     var swipePosition: CGFloat {
@@ -391,6 +393,7 @@ final class HUDSession {
     @ObservationIgnored var onDismiss: (@Sendable () -> Void)?
     @ObservationIgnored var onCompleteReview: (@Sendable (ReviewDecision, [SteeringNote]) -> Void)?
     @ObservationIgnored var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)?
+    @ObservationIgnored var onReconnectWebForward: (@MainActor () -> Void)?
     @ObservationIgnored var onCaptureSnapshot: (@MainActor (String, Data) -> Void)?
     @ObservationIgnored var onBindNote: (@MainActor (UUID, String) -> Void)?
     @ObservationIgnored var onOpenSettings: (@MainActor () -> Void)?
@@ -542,13 +545,29 @@ final class HUDSession {
     }
 
     func candidateLabel(_ candidate: ExtractedCandidate) -> String {
-        for path in [candidate.resolvedPath, candidate.rawPath] where GlanceURLParser.hasWebScheme(path) {
-            if let url = URL(string: path), let host = url.host(percentEncoded: false) {
-                let authority = url.port.map { "\(host):\($0)" } ?? host
-                return authority + url.path
-            }
+        guard let url = Self.candidateWebURL(candidate), let host = url.host(percentEncoded: false) else {
+            return URL(fileURLWithPath: candidate.resolvedPath).lastPathComponent
         }
-        return URL(fileURLWithPath: candidate.resolvedPath).lastPathComponent
+        let authority = url.port.map { "\(host):\($0)" } ?? host
+        let label = authority + url.path
+        guard GlanceURLParser.isRemoteServer(candidate.sourceHint) else { return label }
+
+        let normalizedHost = host.lowercased()
+        let port = GlanceURLParser.effectivePort(for: url)
+        let matchingCount = candidates.lazy.filter { other in
+            guard let otherURL = Self.candidateWebURL(other) else { return false }
+            return other.resolvedPath == candidate.resolvedPath || (
+                otherURL.host(percentEncoded: false)?.lowercased() == normalizedHost &&
+                GlanceURLParser.effectivePort(for: otherURL) == port
+            )
+        }.prefix(2).count
+        guard matchingCount > 1 else { return label }
+        let origin = candidate.sourceHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(origin) · \(url.path.isEmpty ? authority + "/" : label)"
+    }
+
+    private static func candidateWebURL(_ candidate: ExtractedCandidate) -> URL? {
+        GlanceURLParser.validatedWebURL(candidate.resolvedPath) ?? GlanceURLParser.validatedWebURL(candidate.rawPath)
     }
 
     func finishWebAnnotation() {
@@ -579,6 +598,7 @@ final class HUDSession {
 
     func present(_ document: LoadedDocument) {
         isLoadingCandidate = false
+        webLastDisplayURL = nil
         cancelApprovalValidation()
         if review == nil { approvalBlockNotice = nil }
         closeSearch()
@@ -598,6 +618,10 @@ final class HUDSession {
                 : .drifted(changedPaths: remaining, addedPaths: [], deletedPaths: [])
         } else {
             approvalBlockNotice = nil
+        }
+        // Publishing the new document updates the live web URL while keeping the candidate's review state.
+        if case .webURL = document.kind {
+            webReconnectGeneration += 1
         }
         prepareDocument(document, reloading: true)
     }

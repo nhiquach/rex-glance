@@ -1,4 +1,5 @@
 import AppKit
+import GlanceCore
 import SwiftUI
 import WebKit
 
@@ -13,6 +14,56 @@ struct WebPreviewView: View {
     @State private var snapshotError: String?
     @State private var confirmsRetake = false
 
+    private var webOrigin: WebOriginContext? { session.document?.webOrigin }
+    private var loadURL: URL {
+        guard let webOrigin else { return url }
+        if let lastDisplay = session.webLastDisplayURL {
+            return webOrigin.loadURL(for: lastDisplay)
+        }
+        return webOrigin.forwardedURL
+    }
+    private var liveURL: URL? { browser.initialURL == loadURL ? browser.currentURL : nil }
+    private var missingRequiredForward: Bool {
+        remoteOriginHost != nil && GlanceURLParser.isLoopbackHost(url.host(percentEncoded: false) ?? "") && webOrigin == nil
+    }
+    private var liveViewIdentity: String {
+        "\(webOrigin?.originHost ?? remoteOriginHost ?? "local"):\(webOrigin?.localPort ?? 0):\(session.webReconnectGeneration)"
+    }
+
+    enum NavigationDecision: Equatable {
+        case allow
+        case redirect(URL)
+        case block(String)
+    }
+
+    nonisolated static func navigationDecision(for targetURL: URL, webOrigin: WebOriginContext?) -> NavigationDecision {
+        guard let webOrigin else { return .allow }
+        let rewritten = webOrigin.loadURL(for: targetURL)
+        if rewritten != targetURL { return .redirect(rewritten) }
+        if let host = targetURL.host(percentEncoded: false), GlanceURLParser.isLoopbackHost(host) {
+            if GlanceURLParser.effectivePort(for: targetURL) == webOrigin.localPort {
+                return .allow
+            }
+            return .block("Blocked navigation to local address \(targetURL.absoluteString) from remote preview (\(webOrigin.originHost)).")
+        }
+        return .allow
+    }
+
+    private var remoteOriginHost: String? {
+        if let webOrigin { return webOrigin.originHost }
+        let server = session.document?.target.server
+        guard GlanceURLParser.isRemoteServer(server) else { return nil }
+        return server?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canReconnect: Bool {
+        !annotating && webOrigin != nil && session.onReconnectWebForward != nil
+    }
+
+    static func displayURL(for loadedURL: URL, webOrigin: WebOriginContext?) -> URL {
+        webOrigin?.displayURL(for: loadedURL) ?? loadedURL
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -26,6 +77,9 @@ struct WebPreviewView: View {
                         Button("Retry", action: retake)
                     } else {
                         Button("Retry", action: browser.retry)
+                        if canReconnect {
+                            Button("Reconnect Forward") { session.onReconnectWebForward?() }
+                        }
                     }
                 }
                 .font(.caption)
@@ -34,16 +88,44 @@ struct WebPreviewView: View {
             }
             Divider()
             ZStack {
-                GeometryReader { geometry in
-                    ScrollView(.horizontal) {
-                        LiveWebView(browser: browser, url: url)
+                if missingRequiredForward {
+                    VStack(spacing: 8) {
+                        Image(systemName: "network.slash")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text("Remote forward closed")
+                            .font(.headline)
+                        Text("Origin \(remoteOriginHost ?? "remote") · \(url.absoluteString)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if session.onReconnectWebForward != nil, !session.isReviewExpired {
+                            Button("Reconnect Forward") { session.onReconnectWebForward?() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(annotating && snapshot != nil ? 0 : 1)
+                } else {
+                    GeometryReader { geometry in
+                        ScrollView(.horizontal) {
+                            LiveWebView(
+                                browser: browser,
+                                url: loadURL,
+                                webOrigin: webOrigin,
+                                isolateStorage: remoteOriginHost != nil,
+                                onDisplayURLChange: { session.webLastDisplayURL = $0 }
+                            )
+                            .id(liveViewIdentity)
                             .frame(width: viewport.width ?? geometry.size.width, height: geometry.size.height)
                             .frame(minWidth: geometry.size.width)
+                        }
                     }
+                    .opacity(annotating && snapshot != nil ? 0 : 1)
+                    .allowsHitTesting(!annotating)
+                    .accessibilityHidden(annotating)
                 }
-                .opacity(annotating && snapshot != nil ? 0 : 1)
-                .allowsHitTesting(!annotating)
-                .accessibilityHidden(annotating)
                 if annotating {
                     if let snapshot {
                         ImageAnnotatorView(session: session, data: snapshot.pngData, beforeData: nil)
@@ -98,11 +180,29 @@ struct WebPreviewView: View {
                 Button(action: browser.reload) { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("Reload")
                     .help("Reload (⌘R)")
+                if canReconnect && browser.failure == nil {
+                    Button { session.onReconnectWebForward?() } label: { Image(systemName: "network") }
+                        .accessibilityLabel("Reconnect Forward")
+                        .help("Reconnect Forward")
+                }
             }
             .buttonStyle(.borderless)
             .disabled(annotating)
 
-            let address = ((annotating ? snapshot?.url : nil) ?? browser.currentURL ?? url).absoluteString
+            if let origin = remoteOriginHost {
+                Label(origin, systemImage: webOrigin != nil ? "network" : "globe")
+                    .font(.system(.caption, design: .monospaced, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .foregroundStyle(Color.accentColor)
+                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                    .help(originHelp(origin))
+            }
+
+            let rawCurrent = (annotating ? snapshot?.url : nil) ?? liveURL ?? url
+            let address = Self.displayURL(for: rawCurrent, webOrigin: webOrigin).absoluteString
             Text(address)
                 .font(.caption)
                 .lineLimit(1)
@@ -141,6 +241,11 @@ struct WebPreviewView: View {
         }
         .controlSize(.small)
         .padding(8)
+    }
+
+    private func originHelp(_ origin: String) -> String {
+        guard let webOrigin else { return "Remote origin: \(origin)" }
+        return "Remote origin: \(webOrigin.originHost) · Forwarded via 127.0.0.1:\(webOrigin.localPort) → \(webOrigin.remoteHost):\(webOrigin.remotePort)"
     }
 
     private func handleShortcut(_ shortcut: WebShortcut) -> Bool {
@@ -191,7 +296,7 @@ struct WebPreviewView: View {
     }
 
     private func captureSnapshot(_ id: UUID) async {
-        let captureURL = browser.currentURL ?? url
+        let captureURL = Self.displayURL(for: liveURL ?? url, webOrigin: webOrigin)
         let result: (pngData: Data, domIndex: DOMSnapshotIndex?)
         do {
             result = try await browser.capture()
@@ -733,13 +838,19 @@ final class WebBrowser {
 private struct LiveWebView: NSViewRepresentable {
     let browser: WebBrowser
     let url: URL
+    let webOrigin: WebOriginContext?
+    let isolateStorage: Bool
+    let onDisplayURLChange: @MainActor (URL) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(browser: browser) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(browser: browser, webOrigin: webOrigin, onDisplayURLChange: onDisplayURLChange)
+    }
 
     func makeNSView(context: Context) -> WKWebView {
         let coordinator = context.coordinator
+        coordinator.webOrigin = webOrigin
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = isolateStorage ? .nonPersistent() : .default()
         let content = configuration.userContentController
         content.add(coordinator, contentWorld: Coordinator.shortcutWorld, name: Coordinator.shortcutName)
         content.addUserScript(WKUserScript(source: Coordinator.shortcuts, injectionTime: .atDocumentStart,
@@ -749,12 +860,27 @@ private struct LiveWebView: NSViewRepresentable {
         view.uiDelegate = coordinator
         browser.webView = view
         browser.initialURL = url
+        browser.requestedURL = url
+        browser.currentURL = nil
+        browser.failure = nil
+        browser.failedURL = nil
         coordinator.observe(view)
         view.load(URLRequest(url: url))
         return view
     }
 
-    func updateNSView(_ view: WKWebView, context: Context) {}
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.webOrigin = webOrigin
+        guard url != browser.initialURL else { return }
+        // WebKit can still report the previous forward's URL until the new page commits.
+        context.coordinator.awaitingReplacementCommit = true
+        browser.currentURL = nil
+        browser.initialURL = url
+        browser.requestedURL = url
+        browser.failure = nil
+        browser.failedURL = nil
+        view.load(URLRequest(url: url))
+    }
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         view.configuration.userContentController.removeScriptMessageHandler(
@@ -809,8 +935,15 @@ private struct LiveWebView: NSViewRepresentable {
 
         private weak var browser: WebBrowser?
         private var observations: [NSKeyValueObservation] = []
+        var webOrigin: WebOriginContext?
+        var onDisplayURLChange: @MainActor (URL) -> Void
+        var awaitingReplacementCommit = false
 
-        init(browser: WebBrowser) { self.browser = browser }
+        init(browser: WebBrowser, webOrigin: WebOriginContext?, onDisplayURLChange: @escaping @MainActor (URL) -> Void) {
+            self.browser = browser
+            self.webOrigin = webOrigin
+            self.onDisplayURLChange = onDisplayURLChange
+        }
 
         func observe(_ view: WKWebView) {
             func observation<Value>(_ keyPath: KeyPath<WKWebView, Value>) -> NSKeyValueObservation {
@@ -826,7 +959,12 @@ private struct LiveWebView: NSViewRepresentable {
 
         private func updateNavigationState() {
             guard let browser, let view = browser.webView else { return }
-            browser.currentURL = view.url
+            if !awaitingReplacementCommit {
+                browser.currentURL = view.url
+                if let url = view.url {
+                    onDisplayURLChange(WebPreviewView.displayURL(for: url, webOrigin: webOrigin))
+                }
+            }
             browser.loading = view.isLoading
             browser.canGoBack = view.canGoBack
             browser.canGoForward = view.canGoForward
@@ -841,7 +979,21 @@ private struct LiveWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url else { return .cancel }
             if WebBrowser.allowsHTTP(url) {
-                if action.targetFrame?.isMainFrame == true { browser?.requestedURL = url }
+                if action.targetFrame?.isMainFrame == true {
+                    switch WebPreviewView.navigationDecision(for: url, webOrigin: webOrigin) {
+                    case .allow:
+                        browser?.requestedURL = url
+                        return .allow
+                    case let .redirect(rewritten):
+                        browser?.requestedURL = rewritten
+                        webView.load(URLRequest(url: rewritten))
+                        return .cancel
+                    case let .block(reason):
+                        browser?.failure = reason
+                        browser?.failedURL = url
+                        return .cancel
+                    }
+                }
                 return .allow
             }
             guard url.absoluteString == "about:blank", let frame = action.targetFrame,
@@ -852,7 +1004,15 @@ private struct LiveWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             if action.targetFrame == nil, let url = action.request.url, WebBrowser.allowsHTTP(url) {
-                webView.load(action.request)
+                switch WebPreviewView.navigationDecision(for: url, webOrigin: webOrigin) {
+                case .allow:
+                    webView.load(action.request)
+                case let .redirect(rewritten):
+                    webView.load(URLRequest(url: rewritten))
+                case let .block(reason):
+                    browser?.failure = reason
+                    browser?.failedURL = url
+                }
             }
             return nil
         }
@@ -860,6 +1020,11 @@ private struct LiveWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             browser?.failure = nil
             browser?.failedURL = nil
+            updateNavigationState()
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            awaitingReplacementCommit = false
             updateNavigationState()
         }
 

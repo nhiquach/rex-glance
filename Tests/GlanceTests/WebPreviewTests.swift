@@ -210,7 +210,8 @@ enum WebPreviewTests {
         let hud = SnapshotHUD()
         let crop = "/tmp/web-preview-crop.png"
         let coordinator = AppCoordinator(
-            source: TransportRouter(), hud: hud, injector: UnusedInjector(), defaults: defaults, anchor: { nil },
+            source: TransportRouter(forwardManager: RemoteForwardManager(backend: StubForwardBackend())),
+            hud: hud, injector: UnusedInjector(), defaults: defaults, anchor: { nil },
             enrichNotes: { notes, document, target in
                 guard document.binaryData == png, document.resolvedPath == page,
                       case .webURL = document.kind, target.server == "devbox" else { return notes }
@@ -253,7 +254,8 @@ enum WebPreviewTests {
         }
         let recorded = RecordedCrops()
         let coordinator = AppCoordinator(
-            source: TransportRouter(), hud: hud, injector: UnusedInjector(), defaults: defaults, anchor: { nil },
+            source: TransportRouter(forwardManager: RemoteForwardManager(backend: StubForwardBackend())),
+            hud: hud, injector: UnusedInjector(), defaults: defaults, anchor: { nil },
             enrichNotes: { notes, document, target in
                 for note in notes {
                     recorded.append((note.path, target.server, document.binaryData))
@@ -372,5 +374,25 @@ private final class SnapshotHUD: HUDPresenting {
 private struct UnusedInjector: SteeringInjectorProtocol {
     func inject(notes: [SteeringNote], target: GlanceTarget, autoEnter: Bool) async throws -> InjectionResult {
         throw AssertionFailure(message: "Unexpected steering injection", file: #filePath, line: #line)
+    }
+}
+
+private final class StubForwardHandle: ForwardProcessHandle, @unchecked Sendable {
+    let localPort: Int
+    var isRunning = true
+    init(localPort: Int) { self.localPort = localPort }
+    func terminate() { isRunning = false }
+}
+
+private final class StubForwardBackend: ForwardProcessBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextPort = 52_000
+
+    func startForward(key: RemoteForwardKey, scheme: String, sessionID: String?) async throws -> any ForwardProcessHandle {
+        let port = lock.withLock { () -> Int in
+            defer { nextPort += 1 }
+            return nextPort
+        }
+        return StubForwardHandle(localPort: port)
     }
 }

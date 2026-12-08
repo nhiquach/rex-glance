@@ -323,7 +323,7 @@ public struct GlanceMCPServer: Sendable {
                 "compare_before": nonEmptyString,
                 "url": [
                     "type": "string", "minLength": 1,
-                    "description": "HTTP or HTTPS URL to preview in the HUD, including ports forwarded to the Mac.",
+                    "description": "HTTP or HTTPS URL to preview in the HUD. A loopback URL such as http://localhost:3000 with server set automatically uses a managed SSH -L forward through the named Rex host, preserving the original URL and remote crop upload origin.",
                 ],
                 "base": [
                     "type": "string", "minLength": 1,

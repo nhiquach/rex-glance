@@ -102,6 +102,9 @@ public final class HUDWindowController: HUDPresenting {
     public var onSelectInboxItem: (@MainActor (UUID) -> Void)?
     public var onJumpToOrigin: (@MainActor (UUID?) -> Void)?
     public var onReloadDocument: (@MainActor () -> Void)?
+    public var onReconnectWebForward: (@MainActor () -> Void)? {
+        didSet { activeSession?.onReconnectWebForward = onReconnectWebForward }
+    }
     public var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? {
         didSet { activeSession?.onValidateApprove = onValidateApprove }
     }
@@ -351,6 +354,7 @@ public final class HUDWindowController: HUDPresenting {
 
     private func bindCallbacks(to session: HUDSession) {
         session.onValidateApprove = onValidateApprove
+        session.onReconnectWebForward = onReconnectWebForward
         session.inboxItems = inboxItems
         session.activeInboxID = activeInboxID
         session.onCaptureSnapshot = { [weak self, weak session] key, data in

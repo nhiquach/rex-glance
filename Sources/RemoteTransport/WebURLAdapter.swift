@@ -25,6 +25,12 @@ public struct WebURLAdapter: RemoteSource {
         return url
     }
 
+    public static func requiresRemoteForward(url: URL, target: GlanceTarget) -> Bool {
+        GlanceURLParser.isRemoteServer(target.server) &&
+            url.host(percentEncoded: false).map(GlanceURLParser.isLoopbackHost) == true &&
+            GlanceURLParser.effectivePort(for: url) != nil
+    }
+
     public func fetch(target: GlanceTarget) async throws -> LoadedDocument {
         let started = DispatchTime.now()
         try Task.checkCancellation()

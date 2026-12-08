@@ -39,6 +39,7 @@ struct HUDContentView: View {
                 case let .error(message):
                     HUDStatusView(icon: "exclamationmark.circle", title: "Can’t open preview", detail: message)
                 case let .document(document):
+                    // A web candidate keeps its view across reconnects and has its own view even when URLs match.
                     content(document)
                         .id(session.activeViewID)
                 }

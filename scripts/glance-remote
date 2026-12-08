@@ -186,7 +186,7 @@ def parse_arguments(argv):
     commands = parser.add_subparsers(metavar="COMMAND")
     descriptions = {
         "ping": "check whether the HUD is listening",
-        "status": "show HUD status as JSON",
+        "status": "show HUD status (JSON by default)",
         "close": "close the HUD",
         "inbox": "list reviews or open the next inbox item",
         "open": "preview a remote path or the focused Rex pane",
@@ -198,6 +198,8 @@ def parse_arguments(argv):
                                       allow_abbrev=False)
         command_parsers[name] = command
         command.add_argument("--json", action="store_true", help="print JSON")
+        if name == "status":
+            command.add_argument("--text", action="store_true", help="show human-readable status and web forwards")
         command.add_argument("--socket", metavar="PATH", help="override GLANCE_SOCKET")
         command.add_argument("--local", action="store_true", help="allow local HUD testing")
         if name == "inbox":
@@ -479,12 +481,24 @@ def print_response(command, options, response, latency):
             return print_review_result(result, json_output=options.json)
         if options.wait:
             raise ProtocolError("Rex Glance did not return a review decision.")
-    if options.json or command == "status":
+    if options.json or (command == "status" and not options.text):
         print(encode_json(response, sort_keys=True))
         if command == "review" and not ok and response.get("conflict") is True:
             print(f"glance-remote: {message or 'Request failed.'}", file=sys.stderr)
     elif not ok:
         print(f"glance-remote: {message or 'Request failed.'}", file=sys.stderr)
+    elif command == "status":
+        forwards = response.get("activeForwards")
+        if forwards is not None and (
+            not isinstance(forwards, list) or any(not isinstance(label, str) for label in forwards)
+        ):
+            raise ProtocolError("Rex Glance returned an invalid web forward list.")
+        if message is not None:
+            print(message)
+        if forwards:
+            print(f"Web forwards ({len(forwards)}):")
+            for label in forwards:
+                print(f"  - {label}")
     elif command == "ping":
         print(f"{latency:.2f} ms")
     elif command == "inbox" and response.get("inboxItems") is not None:

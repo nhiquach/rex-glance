@@ -104,6 +104,30 @@ class RemoteCLITests(unittest.TestCase):
                 else:
                     self.assertEqual(process.stdout, output + "\n")
 
+    def test_status_text_and_json_with_optional_web_forwards(self):
+        message = "Ready — hud.sock active"
+        labels = [
+            "devbox-b.example.test 127.0.0.1:49152 → localhost:3000",
+            "devbox-a.example.test 127.0.0.1:49153 → localhost:5173",
+        ]
+        for forwards in (None, [], labels):
+            response = {"ok": True, "message": message}
+            if forwards is not None:
+                response["activeForwards"] = forwards
+            with self.subTest(forwards=forwards):
+                text, request = self.exchange(["status", "--text"], response)
+                self.assert_success(text)
+                self.assertEqual(request["command"], "status")
+                expected_text = message + "\n"
+                if forwards:
+                    expected_text += f"Web forwards (2):\n  - {labels[0]}\n  - {labels[1]}\n"
+                self.assertEqual(text.stdout, expected_text)
+
+                raw, request = self.exchange(["status", "--json"], response)
+                self.assert_success(raw)
+                self.assertEqual(request["command"], "status")
+                self.assertEqual(json.loads(raw.stdout), response)
+
     def test_inbox_text_and_json(self):
         items = [
             {"label": "src/app.ts", "status": "queued", "question": "Looks good?"},
@@ -690,6 +714,25 @@ class RemoteCLITests(unittest.TestCase):
                 self.assertEqual(target["literalPath"], literal)
                 self.assertNotIn("line", target)
                 self.assertNotIn("column", target)
+
+    def test_open_and_review_preserve_loopback_url_and_origin_over_hud_socket(self):
+        host = "devbox-b.example.test"
+        session = "session:demo"
+        url = "http://localhost:3000/app"
+        self.env.update(GLANCE_SERVER=host, REX_SESSION=session)
+        for command in ("open", "review"):
+            with self.subTest(command=command):
+                process, request = self.exchange([command, url], {"ok": True})
+                self.assert_success(process)
+                self.assertEqual(request["command"], command)
+                if command == "review":
+                    target, = request["review"]["targets"]
+                else:
+                    target = request["target"]
+                self.assertEqual(
+                    (target["server"], target["sessionID"], target["path"]),
+                    (host, session, url),
+                )
 
     def test_review_url_alongside_positional_targets(self):
         positional = "https://127.0.0.1:5173"
