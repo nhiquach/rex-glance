@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-beta.1] - 2026-12-08
 
-Major multi-sprint release (Sprints 6–10) delivering the full multi-agent review workflow across Mac and remote Rex devboxes.
+Major beta release delivering the full multi-agent review workflow across Mac and remote Rex devboxes.
 
 ### Added
 - **Word-Level Split Diff & Web DOM Grounding:**
