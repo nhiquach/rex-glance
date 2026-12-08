@@ -679,6 +679,7 @@ public struct IPCResponse: Codable, Sendable, Equatable {
     public var inboxItems: [InboxItem]?
     public var lastDelivery: DeliveryOutcome?
     public var summonMetrics: SummonMetrics?
+    public var activeForwards: [String]?
 
     public init(
         ok: Bool,
@@ -691,7 +692,8 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         conflict: Bool? = nil,
         inboxItems: [InboxItem]? = nil,
         lastDelivery: DeliveryOutcome? = nil,
-        summonMetrics: SummonMetrics? = nil
+        summonMetrics: SummonMetrics? = nil,
+        activeForwards: [String]? = nil
     ) {
         self.ok = ok
         self.message = message
@@ -704,6 +706,7 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         self.inboxItems = inboxItems
         self.lastDelivery = lastDelivery
         self.summonMetrics = summonMetrics
+        self.activeForwards = activeForwards
     }
 }
 
@@ -796,6 +799,71 @@ public struct DiffHunk: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct WebOriginContext: Codable, Sendable, Equatable {
+    public var originHost: String
+    public var originalURL: URL
+    public var forwardedURL: URL
+    public var localPort: Int
+    public var remoteHost: String
+    public var remotePort: Int
+    public var sessionID: String?
+
+    public init(
+        originHost: String,
+        originalURL: URL,
+        forwardedURL: URL,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+        sessionID: String? = nil
+    ) {
+        self.originHost = originHost
+        self.originalURL = originalURL
+        self.forwardedURL = forwardedURL
+        self.localPort = localPort
+        self.remoteHost = remoteHost
+        self.remotePort = remotePort
+        self.sessionID = sessionID
+    }
+
+    /// Rewrites a URL served through the Mac loopback forward back to its remote origin URL
+    /// while preserving path, query, and fragment. Non-forwarded URLs are returned unchanged.
+    public func displayURL(for loadedURL: URL) -> URL {
+        guard let loaded = URLComponents(url: loadedURL, resolvingAgainstBaseURL: false),
+              let origin = URLComponents(url: originalURL, resolvingAgainstBaseURL: false),
+              let forward = URLComponents(url: forwardedURL, resolvingAgainstBaseURL: false),
+              loaded.scheme?.lowercased() == forward.scheme?.lowercased(),
+              let host = loaded.host?.lowercased(),
+              GlanceURLParser.isLoopbackHost(host),
+              loaded.port == localPort else {
+            return loadedURL
+        }
+        var rewritten = loaded
+        rewritten.scheme = origin.scheme
+        rewritten.host = origin.host
+        rewritten.port = origin.port
+        return rewritten.url ?? loadedURL
+    }
+
+    /// Rewrites an origin URL targeting the forwarded remote service into its Mac loopback URL.
+    public func loadURL(for originURL: URL) -> URL {
+        guard let candidate = URLComponents(url: originURL, resolvingAgainstBaseURL: false),
+              let origin = URLComponents(url: originalURL, resolvingAgainstBaseURL: false),
+              let forward = URLComponents(url: forwardedURL, resolvingAgainstBaseURL: false),
+              candidate.scheme?.lowercased() == origin.scheme?.lowercased(),
+              let host = candidate.host?.lowercased(),
+              GlanceURLParser.isLoopbackHost(host),
+              GlanceURLParser.effectivePort(for: originURL) == remotePort else {
+            return originURL
+        }
+        var rewritten = candidate
+        rewritten.scheme = forward.scheme
+        rewritten.host = forward.host
+        rewritten.port = localPort
+        return rewritten.url ?? originURL
+    }
+}
+
 public struct LoadedDocument: Sendable, Equatable {
     public var target: GlanceTarget
     public var displayPath: String
@@ -810,6 +878,7 @@ public struct LoadedDocument: Sendable, Equatable {
     public var diffRaw: String?
     public var diffHunks: [DiffHunk]
     public var candidates: [ExtractedCandidate]
+    public var webOrigin: WebOriginContext?
     public var transportUsed: TransportKind
     public var fetchDurationMs: Double
 
@@ -827,6 +896,7 @@ public struct LoadedDocument: Sendable, Equatable {
         diffRaw: String? = nil,
         diffHunks: [DiffHunk] = [],
         candidates: [ExtractedCandidate] = [],
+        webOrigin: WebOriginContext? = nil,
         transportUsed: TransportKind,
         fetchDurationMs: Double = 0
     ) {
@@ -843,6 +913,7 @@ public struct LoadedDocument: Sendable, Equatable {
         self.diffRaw = diffRaw
         self.diffHunks = diffHunks
         self.candidates = candidates
+        self.webOrigin = webOrigin
         self.transportUsed = transportUsed
         self.fetchDurationMs = fetchDurationMs
     }
@@ -1127,6 +1198,7 @@ public protocol HUDPresenting: AnyObject {
     var onCopyRecoverablePayload: (@MainActor (String) -> Void)? { get set }
     var onFirstSelectableReady: (@MainActor (String, String?) -> Void)? { get set }
     var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? { get set }
+    var onReconnectWebForward: (@MainActor () -> Void)? { get set }
     func applyAppearance(_ appearance: HUDAppearanceSettings)
     func showLoading(message: String, anchorFrame: CGRect?)
     func showEmpty(title: String, detail: String, anchorFrame: CGRect?)
@@ -1214,6 +1286,11 @@ public extension HUDPresenting {
     }
 
     var onValidateApprove: (@MainActor (UUID) async -> ApprovalValidationResult)? {
+        get { nil }
+        set {}
+    }
+
+    var onReconnectWebForward: (@MainActor () -> Void)? {
         get { nil }
         set {}
     }

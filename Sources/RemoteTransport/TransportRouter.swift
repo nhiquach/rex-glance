@@ -14,6 +14,7 @@ public enum TransportError: LocalizedError, EmptyPaneError {
     case unknownBaseRef(String)
     case invalidPath(String)
     case invalidWebURL(String)
+    case forwardFailed(server: String, remotePort: Int, detail: String)
     case invalidRemoteResponse
     case rexNotFound
     case clipboardUnavailable
@@ -39,6 +40,8 @@ public enum TransportError: LocalizedError, EmptyPaneError {
         case let .unknownBaseRef(base): return "Unknown git base ref '\(base)'"
         case let .invalidPath(path): return "Cannot read file: \(path)"
         case let .invalidWebURL(reason): return reason
+        case let .forwardFailed(server, remotePort, detail):
+            return "Could not forward \(server) port \(remotePort): \(detail)"
         case .invalidRemoteResponse: return "SSH returned an incomplete or invalid file response"
         case .rexNotFound: return "Could not find the rex executable"
         case .clipboardUnavailable: return "Could not write steering notes to the clipboard"
@@ -48,12 +51,16 @@ public enum TransportError: LocalizedError, EmptyPaneError {
 }
 
 public struct TransportRouter: RemoteSource {
-    private let web = WebURLAdapter()
+    public let forwardManager: RemoteForwardManager
+    private let web: WebURLAdapter
     private let local = LocalAdapter()
     private let ssh = SSHControlMasterAdapter()
     private let rex = RexTransportAdapter()
 
-    public init() {}
+    public init(forwardManager: RemoteForwardManager = RemoteForwardManager()) {
+        self.forwardManager = forwardManager
+        self.web = WebURLAdapter()
+    }
 
     public var kind: TransportKind { .local }
 

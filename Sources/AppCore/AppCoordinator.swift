@@ -10,6 +10,7 @@ public final class AppCoordinator {
     private let originJumper: any RexOriginJumperProtocol
     private let injector: any SteeringInjectorProtocol
     private let journal: ReviewJournal
+    public let forwardManager: RemoteForwardManager?
     private let defaults: UserDefaults
     private let anchor: @MainActor () -> CGRect?
     private let enrichNotes: @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote]
@@ -179,6 +180,7 @@ public final class AppCoordinator {
         originJumper: any RexOriginJumperProtocol = RexOriginJumper(),
         defaults: UserDefaults = .standard,
         journal: ReviewJournal = .inMemory(),
+        forwardManager: RemoteForwardManager? = nil,
         anchor: @escaping @MainActor () -> CGRect? = WindowPositioner.anchorFrame,
         enrichNotes: @escaping @Sendable ([SteeringNote], LoadedDocument, GlanceTarget) async -> [SteeringNote] = { notes, _, _ in notes }
     ) {
@@ -188,6 +190,7 @@ public final class AppCoordinator {
         self.originJumper = originJumper
         self.defaults = defaults
         self.journal = journal
+        self.forwardManager = forwardManager ?? (source as? TransportRouter)?.forwardManager
         self.anchor = anchor
         self.enrichNotes = enrichNotes
 
@@ -248,6 +251,11 @@ public final class AppCoordinator {
 
     private func bindFrame(_ data: Data, to key: String) {
         activeReview?.viewedArtifacts[key]?.frameDigest = DeltaDiffEngine.frameDigest(for: data)
+    }
+
+    public func activeForwardLabels() async -> [String] {
+        guard let forwardManager else { return [] }
+        return await forwardManager.activeForwardsSnapshot().map(\.statusLabel)
     }
 
     public func handle(_ request: IPCRequest) async -> IPCResponse {

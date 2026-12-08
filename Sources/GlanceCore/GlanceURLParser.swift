@@ -89,6 +89,38 @@ public enum GlanceURLParser {
         return url
     }
 
+    public static func isRemoteServer(_ server: String?) -> Bool {
+        guard let trimmed = server?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return !["local", "localhost"].contains(trimmed.lowercased())
+    }
+
+    public static func isLoopbackHost(_ host: String) -> Bool {
+        var normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasPrefix("["), normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        if normalized == "localhost" || normalized == "::1" || normalized == "0.0.0.0" || normalized.hasSuffix(".localhost") {
+            return true
+        }
+        let octets = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4, let first = UInt8(octets[0]), first == 127,
+           octets.dropFirst().allSatisfy({ UInt8($0) != nil }) {
+            return true
+        }
+        return false
+    }
+
+    public static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
     static func splitLocation(_ value: String) -> (path: String, line: Int?, column: Int?) {
         guard !hasWebScheme(value), let last = value.lastIndex(of: ":"), last != value.startIndex,
               let number = positiveInteger(String(value[value.index(after: last)...])) else {

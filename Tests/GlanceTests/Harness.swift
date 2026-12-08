@@ -80,6 +80,9 @@ struct GlanceTestsMain {
         DeltaReviewTests.register(runner)
         DeltaHUDTests.register(runner)
         DeltaClientTests.register(runner)
+        RemoteForwardTests.register(runner)
+        RemoteWebHUDTests.register(runner)
+        RemoteWebClientTests.register(runner)
         let code = await runner.run(filter: filter)
         exit(code)
     }
