@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import GlanceCore
 import ImageIO
+import os
 import RemoteTransport
 import UniformTypeIdentifiers
 
@@ -354,6 +355,44 @@ enum CoreTransportTests {
             try expect(!FileManager.default.fileExists(atPath: path))
             try server.start()
             try expectEqual(try UnixSocketClient.send(IPCRequest(command: .ping), to: path).message, "ping")
+        }
+
+        runner.test("core", "Unix socket handles bursty concurrent fast responses without dropping replies or crashing") {
+            let directory = "/tmp/glance-burst-\(UUID())"
+            let path = directory + "/hud.sock"
+            let server = UnixSocketServer(path: path) { _ in
+                IPCResponse(ok: true, message: "pong")
+            }
+            defer {
+                server.stop()
+                try? FileManager.default.removeItem(atPath: directory)
+            }
+            try server.start()
+
+            for batch in 0..<10 {
+                let responses = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[IPCResponse], Error>) in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let results = OSAllocatedUnfairLock<[Result<IPCResponse, Error>]>(initialState: [])
+                        DispatchQueue.concurrentPerform(iterations: 12) { _ in
+                            let outcome = Result {
+                                try UnixSocketClient.send(IPCRequest(command: .ping), to: path, timeout: 3)
+                            }
+                            results.withLock { $0.append(outcome) }
+                        }
+                        do {
+                            let values = try results.withLock { $0 }.map { try $0.get() }
+                            continuation.resume(returning: values)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+                try expectEqual(responses.count, 12)
+                for response in responses {
+                    try expect(response.ok, "Batch \(batch) response failed: \(response)")
+                    try expectEqual(response.message, "pong")
+                }
+            }
         }
 
         runner.test("core", "POSIX shell escaping and subprocess I/O") {

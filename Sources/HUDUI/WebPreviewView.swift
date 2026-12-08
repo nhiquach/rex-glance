@@ -693,7 +693,7 @@ final class WebBrowser {
             return true;
         };
 
-        const deadline = performance.now() + 8;
+        const deadline = performance.now() + 150;
 
         // Pass 1: viewport-first hit grid (piercing open shadow roots) so visible controls
         // are always grounded even when preceded by thousands of empty nodes.
@@ -717,12 +717,13 @@ final class WebBrowser {
         }
 
         // Pass 2: fast native interactive control sweep (handles small controls between grid lines).
-        if (buckets[2].length < limit && performance.now() < deadline) {
+        if (buckets[2].length < limit) {
+            const controlDeadline = Math.max(deadline, performance.now() + 40);
             const controls = document.querySelectorAll(
                 "button, a[href], input, select, textarea, label, summary, img, [role]"
             );
             for (let i = 0; i < controls.length && i < 600 && buckets[2].length < limit; i++) {
-                if (i % 16 === 0 && performance.now() >= deadline) break;
+                if (i % 16 === 0 && performance.now() >= controlDeadline) break;
                 const el = controls[i];
                 if (visited.has(el)) continue;
                 const r = el.getBoundingClientRect();

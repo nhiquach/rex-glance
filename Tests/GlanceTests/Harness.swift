@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct AssertionFailure: Error, CustomStringConvertible {
@@ -59,6 +60,7 @@ final class TestRunner {
 @main
 struct GlanceTestsMain {
     static func main() async {
+        setbuf(stdout, nil)
         var filter: String?
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--filter"), idx + 1 < args.count {

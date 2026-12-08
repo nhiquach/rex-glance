@@ -142,9 +142,15 @@ public final class UnixSocketServer: Sendable {
     }
 
     private final class ClientConnection: Sendable {
+        private enum CancelAction {
+            case none
+            case closeOnly
+            case respond(IPCResponse)
+        }
+
         private struct State {
             var closed = false
-            var closeOnCancel = false
+            var cancelAction: CancelAction = .none
             var monitor: DispatchSourceRead?
         }
 
@@ -157,62 +163,57 @@ public final class UnixSocketServer: Sendable {
 
         func watchDisconnect(canceling task: Task<Void, Never>) {
             let monitorQueue = DispatchQueue.global(qos: .utility)
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: monitorQueue)
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
-                let alreadyClosed = self.state.withLock { $0.closed }
-                guard !alreadyClosed else { return }
-                var probe: UInt8 = 0
-                let count = Darwin.recv(self.fd, &probe, 1, MSG_PEEK)
-                if count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    task.cancel()
-                    self.closeWithoutResponse()
+            state.withLock { state in
+                guard !state.closed, state.monitor == nil else { return }
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: monitorQueue)
+                source.setEventHandler { [weak self] in
+                    guard let self else { return }
+                    let alreadyClosed = self.state.withLock { $0.closed }
+                    guard !alreadyClosed else { return }
+                    var probe: UInt8 = 0
+                    let count = Darwin.recv(self.fd, &probe, 1, MSG_PEEK)
+                    if count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        task.cancel()
+                        self.closeWithoutResponse()
+                    }
                 }
-            }
-            source.setCancelHandler { [fd, state] in
-                let shouldClose = state.withLock { state -> Bool in
-                    let flag = state.closeOnCancel
-                    state.closeOnCancel = false
-                    return flag
+                source.setCancelHandler { [fd, state = self.state] in
+                    let action = state.withLock { state -> CancelAction in
+                        let pending = state.cancelAction
+                        state.cancelAction = .none
+                        return pending
+                    }
+                    switch action {
+                    case .none:
+                        break
+                    case .closeOnly:
+                        Darwin.close(fd)
+                    case .respond(let response):
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            UnixSocketServer.respond(response, on: fd)
+                        }
+                    }
                 }
-                if shouldClose { Darwin.close(fd) }
-            }
-            let installed = state.withLock { state -> Bool in
-                guard !state.closed else { return false }
                 state.monitor = source
-                return true
-            }
-            if installed {
                 source.activate()
-            } else {
-                source.cancel()
             }
         }
 
         func finish(response: IPCResponse) {
-            let monitor: DispatchSourceRead? = state.withLock { state in
-                guard !state.closed else { return nil }
+            let outcome: (didClose: Bool, monitor: DispatchSourceRead?) = state.withLock { state in
+                guard !state.closed else { return (false, nil) }
                 state.closed = true
-                state.closeOnCancel = false
-                let active = state.monitor
-                state.monitor = nil
-                return active
-            }
-            let wasOpen = monitor != nil || state.withLock { state in
-                if !state.closed {
-                    state.closed = true
-                    return true
+                if let active = state.monitor {
+                    state.cancelAction = .respond(response)
+                    state.monitor = nil
+                    return (true, active)
                 }
-                return false
+                return (true, nil)
             }
-            if let monitor {
-                monitor.setCancelHandler { [fd] in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        UnixSocketServer.respond(response, on: fd)
-                    }
-                }
+            guard outcome.didClose else { return }
+            if let monitor = outcome.monitor {
                 monitor.cancel()
-            } else if wasOpen {
+            } else {
                 DispatchQueue.global(qos: .userInitiated).async { [fd] in
                     UnixSocketServer.respond(response, on: fd)
                 }
@@ -223,9 +224,11 @@ public final class UnixSocketServer: Sendable {
             let monitor: DispatchSourceRead? = state.withLock { state in
                 guard !state.closed else { return nil }
                 state.closed = true
-                state.closeOnCancel = true
                 let active = state.monitor
-                state.monitor = nil
+                if active != nil {
+                    state.cancelAction = .closeOnly
+                    state.monitor = nil
+                }
                 return active
             }
             if let monitor {
