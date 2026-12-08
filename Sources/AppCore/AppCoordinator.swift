@@ -43,6 +43,7 @@ public final class AppCoordinator {
         var viewedArtifacts: [String: ArtifactSnapshotDigest] = [:]
         var viewedTargetsByPath: [String: GlanceTarget] = [:]
         var viewedTextByPath: [String: String] = [:]
+        var scopeTextByPath: [String: String] = [:]
         var viewedTextByKey: [String: String] = [:]
         var viewedOldLinesByKey: [String: [Int: String]] = [:]
         var viewedOldLinesByPath: [String: [Int: String]] = [:]
@@ -1216,6 +1217,9 @@ public final class AppCoordinator {
                 if updated.scopeCodeBaselines[docKey] == nil {
                     updated.scopeCodeBaselines[docKey] = baseline
                 }
+                if let text = doc.textContent, updated.scopeTextByPath[doc.resolvedPath] == nil {
+                    updated.scopeTextByPath[doc.resolvedPath] = text
+                }
                 updated.includeInScope([doc.resolvedPath])
             } else if !existed, let path = Self.scopePath(itemTarget) {
                 if updated.scopeCodeBaselines[key] == nil {
@@ -1731,8 +1735,12 @@ public final class AppCoordinator {
                 linesByKey[textKey] = lines
                 if end <= lines.count { anchorLines[note.id] = Array(lines[(start - 1)..<end]) }
             }
+            var evidenceText = review.scopeTextByPath
+            for (path, text) in review.viewedTextByPath {
+                evidenceText[path] = text
+            }
             parentEvidence = ReviewParentEvidence(
-                textByPath: review.viewedTextByPath, anchorLinesByNoteID: anchorLines, scopePaths: review.scopePaths
+                textByPath: evidenceText, anchorLinesByNoteID: anchorLines, scopePaths: review.scopePaths
             )
         }
         let initialResponse = reviewResponse(

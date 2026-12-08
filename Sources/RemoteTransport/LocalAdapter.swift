@@ -93,9 +93,10 @@ public struct LocalAdapter: RemoteSource {
         let rel: String
         if let explicit {
             selected = explicit
-            url = URL(fileURLWithPath: (selected.path as NSString).expandingTildeInPath).standardizedFileURL
+            let explicitURL = URL(fileURLWithPath: (selected.path as NSString).expandingTildeInPath).standardizedFileURL
             let prefix = try await checkedGit(["rev-parse", "--show-prefix"], in: directory).stdoutText
-            rel = String(prefix.dropLast()) + relativePath(of: url.path, from: directory.path)
+            rel = String(prefix.dropLast()) + relativePath(of: explicitURL.path, from: directory.path)
+            url = URL(fileURLWithPath: root).appendingPathComponent(rel)
         } else {
             let candidates = try await changedFiles(in: repo, commit: commit)
             guard let first = candidates.first else { throw TransportError.noBranchChanges(base) }

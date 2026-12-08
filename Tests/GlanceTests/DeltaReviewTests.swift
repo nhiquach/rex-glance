@@ -3,7 +3,7 @@ import AppKit
 import Foundation
 import GlanceCore
 @testable import HUDUI
-import RemoteTransport
+@testable import RemoteTransport
 
 enum DeltaReviewTests {
     static func register(_ runner: TestRunner) {
@@ -48,6 +48,9 @@ enum DeltaReviewTests {
         }
         runner.test("delta review", "rebuilds branch scope on reload, captures old-side anchors, and ignores pending parents") {
             try await reloadScopeAndOldSideAnchors()
+        }
+        runner.test("delta review", "approves a real symlinked /tmp git branch review cleanly and classifies Pass 2 edits") {
+            try await realTmpGitBranchDeltaAndApprove()
         }
     }
 
@@ -615,6 +618,83 @@ enum DeltaReviewTests {
         } else {
             throw failure("Expected unreachable for SSH read failure, got \(String(describing: childSession.approvalBlockNotice))")
         }
+    }
+
+    @MainActor
+    private static func realTmpGitBranchDeltaAndApprove() async throws {
+        // Use /tmp explicitly (symlink to /private/tmp on macOS) with real LocalAdapter + git!
+        let repoPath = "/tmp/rex-glance-delta-\(UUID().uuidString)"
+        let repoURL = URL(fileURLWithPath: repoPath)
+        let fm = FileManager.default
+        try fm.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: repoURL) }
+
+        func git(_ args: [String]) async throws {
+            _ = try await ProcessRunner.checked("/usr/bin/git", arguments: args, workingDirectory: repoURL)
+        }
+        try await git(["init", "-q"])
+        try await git(["config", "user.name", "Test"])
+        try await git(["config", "user.email", "test@example.test"])
+        try "let a = 1\nlet bug = true\n".write(to: repoURL.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
+        try "let b = 1\n".write(to: repoURL.appendingPathComponent("b.swift"), atomically: true, encoding: .utf8)
+        try "let c = 1\n".write(to: repoURL.appendingPathComponent("c.swift"), atomically: true, encoding: .utf8)
+        try await git(["add", "."])
+        try await git(["commit", "-q", "-m", "initial"])
+
+        // Pass 1 working-tree changes
+        try "let a = 1\nlet bug = false\n".write(to: repoURL.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: repoURL.appendingPathComponent("b.swift"), atomically: true, encoding: .utf8)
+        try "let c = 2\n".write(to: repoURL.appendingPathComponent("c.swift"), atomically: true, encoding: .utf8)
+
+        _ = NSApplication.shared
+        let hud = HUDWindowController()
+        let journal = ReviewJournal.inMemory()
+        let coordinator = AppCoordinator(
+            source: LocalAdapter(), hud: hud, injector: UnusedInjector(),
+            defaults: UserDefaults(suiteName: "DeltaReviewTests.\(UUID())")!, journal: journal, anchor: { nil }
+        )
+        defer { coordinator.shutdown() }
+
+        let pass1 = ReviewRequest(targets: [.init(pwd: repoPath, diffBaseRef: "HEAD")], timeoutSeconds: 5)
+        let pass1Pending = Task { await coordinator.handle(.init(command: .review, review: pass1)) }
+        try await waitUntil { hud.activeSession?.review?.reviewID == pass1.reviewID && hud.activeSession?.document != nil }
+        let s1 = try require(hud.activeSession)
+        let aPath = try require(s1.document?.resolvedPath)
+        s1.queue.begin(path: aPath, anchor: .lines(start: 2, end: 2, symbol: nil))
+        s1.queue.draftText = "Fix bug line"
+        s1.requestChangesReview()
+        let r1 = try require(await pass1Pending.value.reviewResult)
+        let scope1 = try require(r1.reviewedManifest?.scopePaths)
+        // Must have exact 3 unique standardized paths (no /tmp vs /private/tmp duplicates!)
+        try expectEqual(scope1.count, 3)
+        try expectEqual(Set(scope1).count, 3)
+
+        // Pass 2: fix a.swift, incidental edit in unopened b.swift, new untracked d.swift, leave c.swift unchanged
+        try "let a = 1\n// fixed\nlet bug = false\n".write(to: repoURL.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
+        try "let b = 99\n".write(to: repoURL.appendingPathComponent("b.swift"), atomically: true, encoding: .utf8)
+        try "let d = 1\n".write(to: repoURL.appendingPathComponent("d.swift"), atomically: true, encoding: .utf8)
+
+        let pass2 = ReviewRequest(
+            targets: [.init(pwd: repoPath, diffBaseRef: "HEAD")], timeoutSeconds: 5, parentReviewID: pass1.reviewID
+        )
+        let pass2Pending = Task { await coordinator.handle(.init(command: .review, review: pass2)) }
+        try await waitUntil { hud.activeSession?.review?.reviewID == pass2.reviewID && hud.activeSession?.document != nil }
+        let s2 = try require(hud.activeSession)
+        let canonicalRoot = (aPath as NSString).deletingLastPathComponent
+        let bPath = "\(canonicalRoot)/b.swift"
+        let cPath = "\(canonicalRoot)/c.swift"
+        let dPath = "\(canonicalRoot)/d.swift"
+        try await waitUntil {
+            let tags = s2.review?.followUp?.candidateTags ?? [:]
+            return tags[aPath] == .requestedFix && tags[bPath] == .incidentalEdit &&
+                tags[cPath] == .unchangedSinceParent && tags[dPath] == .newFile
+        }
+        // Approving an unchanged real /tmp git branch review MUST succeed on first try (no false drift loop!)
+        s2.approveReview()
+        let r2 = try require(await pass2Pending.value.reviewResult)
+        try expectEqual(r2.decision, .approved)
+        try expectEqual(r2.reviewedManifest?.parentReviewID, pass1.reviewID)
+        try expectEqual(r2.reviewedManifest?.scopePaths.count, 4)
     }
 
     private static func note(_ path: String, _ start: Int, _ end: Int? = nil) -> SteeringNote {
