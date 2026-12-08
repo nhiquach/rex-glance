@@ -13,12 +13,13 @@ When coding agents edit files or generate screenshots in local or remote Linux d
 Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding agent asks for human review:
 
 - **Sub-50ms floating inspection:** Automatically extracts touched file paths from the focused Rex pane and opens a translucent HUD centered over your Rex window without stealing app activation.
-- **Rich native viewers & live Web preview:** Tree-sitter syntax-highlighted diffs & files (Swift, TypeScript, Go, Rust, JSON, Bash) with collapsible unchanged hunks, horizontal scroll & line wrap (`W`), rendered Markdown preview, interactive JSON tree, zoomable image preview, and a live `WKWebView` dev-server preview (`glance open http://localhost:3000`) with viewport presets and 2× Retina **Browse ↔ Annotate (`A`)** snapshot capture.
+- **Rich native viewers, Split Diff & live Web preview:** Tree-sitter syntax-highlighted Unified & side-by-side **Split Diff (`S`)** with word-level inline highlights, collapsible unchanged hunks, in-review search (`/` / `⌘F`) across folds, `⌘K` Quick Switcher (pending reviews, candidates, current-file symbols), rendered Markdown preview, interactive JSON tree, zoomable image preview, and a live `WKWebView` dev-server preview with viewport presets, 2× Retina **Browse ↔ Annotate (`A`)** snapshot capture, and isolated-world **DOM element grounding**.
+- **Origin-aware remote dev-server previews:** Opening or reviewing a remote loopback URL (e.g. `http://localhost:3000` on a remote Rex host) automatically allocates and owns a Mac loopback `-L` forward through `rex -S <host> forward`, isolates cookies per origin, shows the remote host badge, keeps notes/crops bound to the remote origin, and cleans up forwards on close/expiry.
 - **Native Settings & Match Rex theming:** Press `Cmd+,` (or click the gear icon) for a Settings window floating above the HUD — live **Match Rex** theme & code font inheritance (plus System / Dark / Light), configurable Carbon global Review Inbox hotkey (default `Ctrl+Option+G`), diff context lines, web data cleanup, and async SSH socket reset.
-- **Blocking agent review gates & branch diffs:** Agents can summon `glance review ... --wait --json` (or `--base main` to review an entire branch against a base ref), attach inline `--callout` highlights on risky lines, compare `--compare before.png after.png` screenshots with a swipe slider, and receive structured JSON approval or change requests.
-- **Visual grounding crops:** Drop a pin or bounding box on an image and Rex Glance renders a zoomed annotated PNG crop (and uploads it to remote Rex hosts automatically) alongside `(x, y, w, h)` coordinates for multimodal agents.
-- **Multi-agent Review Inbox:** Watches live Rex events and OSC 7501 `program_status` (`blocked` / `needs_input`) plus pending review gates, showing a menu-bar count badge you can triage sequentially with **`Ctrl+Cmd+G`** in Rex or the system-wide **`Ctrl+Option+G`** global hotkey.
-- **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview` and `glance_request_review` with optional `base`/`pwd` support, plus `glance_inbox_list`).
+- **Durable review gates, delta follow-ups & drift checks:** Agents summon `glance review ... --wait --json` with `--idempotency-key`, query durable receipts via `glance review status` (or MCP `glance_review_status`), submit second-pass `--parent <review-id>` delta reviews showing changed hunks beside prior notes with `Fix`/`Incidental`/`New` badges, and receive a `reviewedManifest` backed by pre-approval drift validation (`File changed — Reload (⌘R)`).
+- **Parkable multi-agent Review Inbox & origin jump:** Park reviews mid-draft (`Esc` / `⌘G` / inbox switch) preserving drafts, queues, cursors, and web snapshots across restarts, jump back to the originating Rex pane (`⌘J`), reload in place (`⌘R`), inspect explicit delivery outcomes, and triage fleets with **`Ctrl+Cmd+G`** or **`Ctrl+Option+G`**.
+- **Visual grounding crops:** Drop a pin or bounding box on an image or web snapshot and Rex Glance renders a zoomed annotated PNG crop (and uploads it to remote Rex hosts automatically) alongside `(x, y, w, h)` coordinates and DOM element metadata for multimodal agents.
+- **Built-in Agent Skill & MCP Server:** Run `glance skill setup` or connect any MCP client to `glance mcp` (`glance_show_preview`, `glance_request_review`, `glance_review_status`, `glance_inbox_list`).
 - **Local & remote ready:** Works across local folders, multiplexed SSH (`ControlMaster`) over Tailscale/SSH, Rex Remote Control (`rex -S` / `rex open`), and remote-initiated blocking reviews via `scripts/glance-remote` + `scripts/glance-tunnel.sh`.
 
 ---
@@ -34,7 +35,7 @@ Rex Glance stays invisible until you press **`Cmd+G`** — or until a coding age
 ## Quick Install (Pilot / Beta)
 
 > **Note on macOS Gatekeeper (Pilot / Beta Builds):**
-> Early `v0.3.0-beta` releases are **ad-hoc signed** (not yet notarized with an Apple Developer ID).
+> Early beta releases are **ad-hoc signed** (not yet notarized with an Apple Developer ID).
 > - `install.sh` verifies the SHA-256 checksum and clears the download quarantine attribute automatically.
 > - If you download a `.zip` or `.dmg` manually from GitHub Releases, run:
 >   ```bash
